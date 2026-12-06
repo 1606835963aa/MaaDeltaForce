@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -286,9 +287,26 @@ def compile_native_launcher(stage_dir: Path) -> Path:
     return out_exe
 
 
+def compute_runtime_abi() -> str:
+    """基于嵌入式 Python 版本与 requirements-release.txt 生成运行时 ABI 指纹，供增量热更判断兼容性。"""
+    req_file = PROJECT_ROOT / "requirements-release.txt"
+    req_bytes = req_file.read_bytes() if req_file.is_file() else b""
+    digest = hashlib.sha256(f"{PYTHON_EMBED_VERSION}\n".encode("utf-8") + req_bytes).hexdigest()[:8]
+    py_tag = PYTHON_EMBED_VERSION.replace(".", "")
+    return f"py{py_tag}-{digest}"
+
+
 def copy_project_files(stage_dir: Path, version: str) -> None:
     print("[Build] 复制程序代码、Pipeline 资源、OCR 模型与云游戏外壳（自动剥离个人登录缓存与调试文件）...")
     ignore_py = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store")
+    ignore_res = shutil.ignore_patterns(
+        "__pycache__",
+        "*.pyc",
+        "*.pyo",
+        ".DS_Store",
+        "social_preview_*",
+        "maadf_mascot_2k.png",
+    )
 
     root_files = [
         "gui_app.py",
@@ -307,8 +325,9 @@ def copy_project_files(stage_dir: Path, version: str) -> None:
         if src.is_file():
             shutil.copy2(src, stage_dir / fname)
 
-    for dname in ("gui", "agent", "resource"):
+    for dname in ("gui", "agent"):
         shutil.copytree(PROJECT_ROOT / dname, stage_dir / dname, ignore=ignore_py, dirs_exist_ok=True)
+    shutil.copytree(PROJECT_ROOT / "resource", stage_dir / "resource", ignore=ignore_res, dirs_exist_ok=True)
 
     # 云游戏外壳：仅复制程序与注入脚本，绝不复制 cache/ 或 debug/（防泄露登录态）
     cs_dst = stage_dir / "cloud-shell"
@@ -327,8 +346,13 @@ def copy_project_files(stage_dir: Path, version: str) -> None:
     exc_src = PROJECT_ROOT / "config" / "profit_exclude.json"
     if exc_src.is_file():
         shutil.copy2(exc_src, cfg_dst / "profit_exclude.json")
+    runtime_abi = compute_runtime_abi()
     (cfg_dst / "release_mode.json").write_text(
-        json.dumps({"release": True, "version": version}, ensure_ascii=False, indent=2),
+        json.dumps(
+            {"release": True, "version": version, "runtime_abi": runtime_abi},
+            ensure_ascii=False,
+            indent=2,
+        ),
         encoding="utf-8",
     )
 
@@ -369,6 +393,47 @@ def create_zip_archive(stage_dir: Path, zip_path: Path) -> None:
     print(f"[Build] 压缩包构建完成: {zip_path} ({_human_size(zip_path.stat().st_size)})")
 
 
+def create_app_update_archive(stage_dir: Path, update_zip_path: Path) -> None:
+    """构建仅包含程序代码/Pipeline/图标/配置模板的轻量热更包（不含 runtime/ 与 OCR 模型，约 1-2 MB）。"""
+    print(f"[Build] 正在打包轻量增量热更包: {update_zip_path} ...")
+    if update_zip_path.exists():
+        update_zip_path.unlink()
+
+    excluded_prefixes = (
+        "runtime/",
+        "resource/model/",
+        "cloud-shell/cache/",
+        "cloud-shell/debug/",
+        "captures/",
+        "debug/",
+    )
+    excluded_files = {
+        "cloud-shell/maaend-cloud.exe",
+        "user_config.yaml",
+        "config/gui_settings.json",
+        "config/profit_exclude.json",
+        "config/bench_state.json",
+        "config/stash_alert.json",
+        "config/profit_plan.json",
+    }
+
+    count = 0
+    with zipfile.ZipFile(update_zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for file_path in sorted(stage_dir.rglob("*")):
+            if not file_path.is_file():
+                continue
+            rel = file_path.relative_to(stage_dir).as_posix()
+            rel_lower = rel.lower()
+            if rel_lower in excluded_files or any(rel_lower.startswith(p) for p in excluded_prefixes):
+                continue
+            zf.write(file_path, rel)
+            count += 1
+    print(
+        f"[Build] 轻量热更包构建完成: {update_zip_path} "
+        f"({count} 个文件, {_human_size(update_zip_path.stat().st_size)})"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="构建 DeltaForceMaa Windows 免依赖便携发布包（方案一：嵌入式 Python）")
     parser.add_argument("--version", default="1.0.0", help="发布版本号 (默认: 1.0.0)")
@@ -380,6 +445,7 @@ def main() -> int:
     stage_name = f"DeltaForceMaa-v{args.version}-win64-portable"
     stage_dir = RELEASE_DIR / stage_name
     zip_path = RELEASE_DIR / f"{stage_name}.zip"
+    app_update_zip = RELEASE_DIR / f"DeltaForceMaa-v{args.version}-app-update.zip"
 
     if stage_dir.exists():
         print(f"[Build] 清理旧构建目录: {stage_dir}")
@@ -397,6 +463,7 @@ def main() -> int:
 
     if not args.no_zip:
         create_zip_archive(stage_dir, zip_path)
+        create_app_update_archive(stage_dir, app_update_zip)
 
     return 0
 

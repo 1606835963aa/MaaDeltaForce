@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QPixmap
+from PySide6.QtGui import QFont, QImage, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -20,14 +20,12 @@ from qfluentwidgets import (
     CardWidget,
     CheckBox,
     ComboBox,
-    CompactSpinBox,
     FluentIcon,
     IconWidget,
     IndeterminateProgressBar,
     PrimaryPushButton,
     PushButton,
     ScrollArea,
-    SpinBox,
     StrongBodyLabel,
     SubtitleLabel,
     TextEdit,
@@ -37,7 +35,7 @@ from qfluentwidgets import (
 
 from agent.craft_service import DEPARTMENTS, DEPARTMENT_LABELS
 from gui.log_formatter import LogEntry, render_log_html
-from gui.state import AppState, BenchState
+from gui.state import AppState, BenchState, PREVIEW_REFRESH_PRESETS, normalize_preview_interval_ms
 from gui.theme import DEPT_COLORS, DEPT_SUBTITLES, badge_stylesheet, format_seconds, surface_palette
 
 
@@ -285,22 +283,26 @@ class DashboardPage(ScrollArea):
         sec_hdr.addWidget(self.snapshot_hint)
         layout.addLayout(sec_hdr)
 
-        grid = QGridLayout()
+        self.bench_row_widget = QWidget(container)
+        self.bench_row_widget.setStyleSheet("background: transparent;")
+        grid = QGridLayout(self.bench_row_widget)
+        grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(10)
         self.bench_cards: dict[str, BenchCard] = {}
         for idx, dep in enumerate(DEPARTMENTS):
-            card = BenchCard(dep, container)
+            card = BenchCard(dep, self.bench_row_widget)
             self.bench_cards[dep] = card
             grid.addWidget(card, 0, idx)
-        layout.addLayout(grid)
+        layout.addWidget(self.bench_row_widget)
 
         # 5. Bottom Split: Live Screenshot Preview + Mini Log Stream
         bottom_row = QHBoxLayout()
         bottom_row.setSpacing(12)
 
         # Left: Screenshot Preview Card
-        preview_card = CardWidget(container)
+        self.preview_card = CardWidget(container)
+        preview_card = self.preview_card
         pv_layout = QVBoxLayout(preview_card)
         pv_layout.setContentsMargins(14, 10, 14, 12)
         pv_layout.setSpacing(8)
@@ -313,18 +315,17 @@ class DashboardPage(ScrollArea):
         pv_hdr.addStretch(1)
 
         self.chk_auto_preview = CheckBox("自动刷新", preview_card)
-        self.spin_preview_sec = CompactSpinBox(preview_card)
-        self.spin_preview_sec.setRange(2, 120)
-        self.spin_preview_sec.setFixedWidth(84)
-        self.spin_preview_sec.setToolTip("自动抓取实时预览画面的间隔（2 ~ 120 秒）")
-        self.lbl_preview_unit = CaptionLabel("秒", preview_card)
+        self.combo_preview_interval = ComboBox(preview_card)
+        for _ms, label in PREVIEW_REFRESH_PRESETS:
+            self.combo_preview_interval.addItem(label)
+        self.combo_preview_interval.setFixedWidth(156)
+        self.combo_preview_interval.setToolTip("选择实时画面预览的自动刷新频率")
 
         self.btn_pv_refresh = TransparentToolButton(FluentIcon.SYNC, preview_card)
         self.btn_pv_refresh.setToolTip("立即抓取当前云游戏画面")
 
         pv_hdr.addWidget(self.chk_auto_preview)
-        pv_hdr.addWidget(self.spin_preview_sec)
-        pv_hdr.addWidget(self.lbl_preview_unit)
+        pv_hdr.addWidget(self.combo_preview_interval)
         pv_hdr.addWidget(self.btn_pv_refresh)
         pv_layout.addLayout(pv_hdr)
 
@@ -363,10 +364,7 @@ class DashboardPage(ScrollArea):
         layout.addLayout(bottom_row, 1)
 
         self._last_pixmap_path: str = ""
-        self._preview_iv_timer = QTimer(self)
-        self._preview_iv_timer.setSingleShot(True)
-        self._preview_iv_timer.setInterval(300)
-        self._preview_iv_timer.timeout.connect(self._flush_preview_interval)
+        self._last_pixmap: QPixmap | None = None
 
         self._connect_signals()
         self.refresh_theme()
@@ -393,13 +391,14 @@ class DashboardPage(ScrollArea):
         self.combo_env.currentIndexChanged.connect(self._on_env_changed)
         self.combo_mode.currentIndexChanged.connect(self._on_mode_changed)
         self.chk_auto_preview.stateChanged.connect(self._on_auto_preview_toggled)
-        self.spin_preview_sec.valueChanged.connect(lambda _v: self._preview_iv_timer.start())
+        self.combo_preview_interval.currentIndexChanged.connect(self._on_preview_preset_changed)
 
         self.state.task_state_changed.connect(self._on_task_state_changed)
         self.state.benches_updated.connect(self._refresh_benches)
         self.state.profit_plan_updated.connect(lambda _: self._refresh_benches())
         self.state.stash_alert_updated.connect(self._refresh_stash_alert)
         self.state.screenshot_updated.connect(self._update_preview)
+        self.state.screenshot_image_updated.connect(self._update_preview_image)
         self.state.log_entry_received.connect(self._append_mini_log)
         self.state.settings_updated.connect(lambda _: self._sync_controls_from_settings())
 
@@ -437,14 +436,18 @@ class DashboardPage(ScrollArea):
         self.combo_mode.blockSignals(False)
 
         auto_pv = bool(self.state.gui_settings.get("preview_auto_refresh", False))
-        pv_sec = max(2, min(120, int(self.state.gui_settings.get("preview_refresh_interval", 5))))
+        pv_ms = normalize_preview_interval_ms(self.state.gui_settings)
+        preset_idx = next(
+            (i for i, (ms, _) in enumerate(PREVIEW_REFRESH_PRESETS) if ms == pv_ms),
+            2,
+        )
         self.chk_auto_preview.blockSignals(True)
         self.chk_auto_preview.setChecked(auto_pv)
         self.chk_auto_preview.blockSignals(False)
-        self.spin_preview_sec.blockSignals(True)
-        self.spin_preview_sec.setValue(pv_sec)
-        self.spin_preview_sec.setEnabled(auto_pv)
-        self.spin_preview_sec.blockSignals(False)
+        self.combo_preview_interval.blockSignals(True)
+        self.combo_preview_interval.setCurrentIndex(preset_idx)
+        self.combo_preview_interval.setEnabled(auto_pv)
+        self.combo_preview_interval.blockSignals(False)
 
         if self.state.is_release_mode:
             ctrl = str(self.state.gui_settings.get("controller", "auto"))
@@ -472,13 +475,15 @@ class DashboardPage(ScrollArea):
 
     def _on_auto_preview_toggled(self, _state: int) -> None:
         enabled = self.chk_auto_preview.isChecked()
-        self.spin_preview_sec.setEnabled(enabled)
+        self.combo_preview_interval.setEnabled(enabled)
         self.state.save_gui_settings({"preview_auto_refresh": enabled})
         if enabled:
-            self.state.capture_now(silent=True)
+            self.state.capture_preview_frame()
 
-    def _flush_preview_interval(self) -> None:
-        self.state.save_gui_settings({"preview_refresh_interval": int(self.spin_preview_sec.value())})
+    def _on_preview_preset_changed(self, idx: int) -> None:
+        if 0 <= idx < len(PREVIEW_REFRESH_PRESETS):
+            ms = PREVIEW_REFRESH_PRESETS[idx][0]
+            self.state.save_gui_settings({"preview_refresh_interval_ms": ms})
 
     def _on_start_loop(self) -> None:
         is_profit = self.state.gui_settings.get("plan_mode", "profit") == "profit"
@@ -538,14 +543,10 @@ class DashboardPage(ScrollArea):
         self.alert_text.setText(f"仓库空间不足告警：{names} —— 已安全跳过该部门，其余部门继续运行，请上线清仓。")
         self.alert_card.setVisible(True)
 
-    def _update_preview(self, image_path: str) -> None:
-        p = Path(image_path)
-        if not p.is_file():
-            return
-        self._last_pixmap_path = image_path
-        pix = QPixmap(image_path)
+    def _render_pixmap(self, pix: QPixmap, timestamp_text: str) -> None:
         if pix.isNull():
             return
+        self._last_pixmap = pix
         target_size = self.preview_label.size()
         if target_size.width() < 200:
             target_size.setWidth(480)
@@ -554,20 +555,43 @@ class DashboardPage(ScrollArea):
             target_size.width() - 8,
             target_size.height() - 8,
             Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
+            Qt.TransformationMode.FastTransformation
+            if self.state._preview_timer.isActive() and self.state._preview_timer.interval() <= 500
+            else Qt.TransformationMode.SmoothTransformation,
         )
         self.preview_label.setPixmap(scaled)
+        self.preview_meta.setText(timestamp_text)
+
+    def _update_preview(self, image_path: str) -> None:
+        p = Path(image_path)
+        if not p.is_file():
+            return
+        self._last_pixmap_path = image_path
+        pix = QPixmap(image_path)
+        if pix.isNull():
+            return
         mtime = datetime.fromtimestamp(p.stat().st_mtime).strftime("%H:%M:%S")
-        self.preview_meta.setText(f"更新于 {mtime}")
+        self._render_pixmap(pix, f"更新于 {mtime}")
+
+    def _update_preview_image(self, image: QImage) -> None:
+        if image is None or image.isNull():
+            return
+        pix = QPixmap.fromImage(image)
+        now_txt = datetime.now().strftime("%H:%M:%S")
+        self._render_pixmap(pix, f"实时 {now_txt}")
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if self._last_pixmap_path:
+        if self._last_pixmap is not None:
+            QTimer.singleShot(50, lambda: self._render_pixmap(self._last_pixmap, self.preview_meta.text()))
+        elif self._last_pixmap_path:
             QTimer.singleShot(50, lambda: self._update_preview(self._last_pixmap_path))
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if self._last_pixmap_path:
+        if self._last_pixmap is not None:
+            self._render_pixmap(self._last_pixmap, self.preview_meta.text())
+        elif self._last_pixmap_path:
             self._update_preview(self._last_pixmap_path)
 
     def _append_mini_log(self, entry: LogEntry) -> None:
