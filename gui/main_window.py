@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QCloseEvent, QColor
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from qfluentwidgets import (
@@ -12,6 +14,7 @@ from qfluentwidgets import (
     MSFluentWindow,
     MessageBoxBase,
     NavigationItemPosition,
+    PushButton,
     RadioButton,
     SubtitleLabel,
     Theme,
@@ -19,6 +22,9 @@ from qfluentwidgets import (
     setThemeColor,
 )
 
+from agent.updater import UpdateInfo, launch_installer_update, launch_portable_update_script
+from gui.coach_marks import CoachMarkStep, CoachMarksOverlay
+from gui.feedback_dialog import FeedbackDialog
 from gui.pages.dashboard import DashboardPage
 from gui.pages.logs import LogPage
 from gui.pages.profit import ProfitPage
@@ -26,6 +32,7 @@ from gui.pages.queue import QueuePage
 from gui.pages.settings import SettingsPage
 from gui.state import AppState
 from gui.theme import ACCENT_COLOR, build_app_icon
+from gui.update_dialog import UpdateDialog
 
 
 class CloseConfirmDialog(MessageBoxBase):
@@ -99,12 +106,29 @@ class MainWindow(MSFluentWindow):
         self._init_tray()
         self._connect_signals()
         self._center_on_screen()
+        self._coach_overlay: CoachMarksOverlay | None = None
+
+        # 首次使用时自动展示新手教学 Coach Marks
+        if not bool(self.state.gui_settings.get("onboarding_completed", False)):
+            QTimer.singleShot(450, self.start_onboarding)
+
+        # 启动后延迟 3.5 秒静默检查更新（不阻塞冷启动）
+        if bool(self.state.gui_settings.get("auto_check_update", True)):
+            QTimer.singleShot(3500, lambda: self.state.check_for_updates(manual=False))
 
     def _init_navigation(self) -> None:
         self.addSubInterface(self.dashboard_page, FluentIcon.HOME, "总览")
         self.addSubInterface(self.profit_page, FluentIcon.MARKET, "收益榜")
         self.addSubInterface(self.queue_page, FluentIcon.EDIT, "队列")
         self.addSubInterface(self.log_page, FluentIcon.COMMAND_PROMPT, "日志")
+        self.navigationInterface.addItem(
+            routeKey="feedbackAction",
+            icon=getattr(FluentIcon, "FEEDBACK", FluentIcon.CHAT),
+            text="反馈",
+            onClick=self._open_feedback_dialog,
+            selectable=False,
+            position=NavigationItemPosition.BOTTOM,
+        )
         self.addSubInterface(
             self.settings_page,
             FluentIcon.SETTING,
@@ -136,8 +160,171 @@ class MainWindow(MSFluentWindow):
 
     def _connect_signals(self) -> None:
         self.state.toast_requested.connect(self._show_toast)
+        self.state.update_check_finished.connect(self._on_update_check_finished)
+        self.state.update_check_failed.connect(self._on_update_check_failed)
         self.dashboard_page.jump_to_logs.connect(lambda: self.switchTo(self.log_page))
+        self.log_page.feedback_requested.connect(self._open_feedback_dialog)
         self.settings_page.theme_changed.connect(self._on_theme_changed)
+        self.settings_page.replay_onboarding_requested.connect(self.start_onboarding)
+
+    def _open_feedback_dialog(self) -> None:
+        dlg = FeedbackDialog(self.state, self)
+        dlg.exec()
+
+    def _build_onboarding_steps(self) -> list[CoachMarkStep]:
+        dp = self.dashboard_page
+        go_dash = lambda: self.switchTo(dp)
+
+        def _nav_feedback_widget():
+            try:
+                return self.navigationInterface.widget("feedbackAction")
+            except Exception:
+                return None
+
+        return [
+            CoachMarkStep(
+                title="第一步：启动后台云游戏并登录",
+                description=(
+                    "首次使用请先点击「启动云游戏外壳」，在弹出的 720p 窗口中登录你的 START 云游戏账号。"
+                    "登录态会自动保存，之后启动挂机时也会自动拉起窗口，全程不占用键鼠。"
+                ),
+                target_getter=lambda: dp.btn_shell,
+                before_show=go_dash,
+                padding=8,
+                radius=8,
+            ),
+            CoachMarkStep(
+                title="第二步：选择制造规划策略",
+                description=(
+                    "默认「联机最高时薪」会自动同步全网实时行情，为每个工作台自动选择每小时净利最高的物品；"
+                    "若想按自定义顺序制造，也可切换为「静态队列」并在左侧「队列」页编排。"
+                ),
+                target_getter=lambda: dp.combo_mode,
+                before_show=go_dash,
+                padding=8,
+                radius=8,
+            ),
+            CoachMarkStep(
+                title="第三步：一键启动无人值守挂机",
+                description=(
+                    "登录完成后点击这里，软件将自动进入特勤处、领取成品并开始新一轮制造。"
+                    "当下次完工等待 ≥ 10 分钟时还会自动退出云游戏节省时长，完工前再自动重连收菜。"
+                ),
+                target_getter=lambda: dp.btn_loop,
+                before_show=go_dash,
+                padding=8,
+                radius=8,
+            ),
+            CoachMarkStep(
+                title="第四步：实时掌握 4 个工作台进度",
+                description=(
+                    "技术中心、工作台、制药台与防具台的制造状态和剩余时间一目了然。"
+                    "倒计时按完工时间戳持久化保存，关闭软件再打开依然准确计时；若遇满仓会自动安全跳过并提醒。"
+                ),
+                target_getter=lambda: dp.bench_row_widget,
+                before_show=go_dash,
+                padding=8,
+                radius=12,
+            ),
+            CoachMarkStep(
+                title="第五步：后台实时画面预览",
+                description=(
+                    "不用切出云游戏窗口，勾选「自动刷新」并选择刷新频率（最高支持每 1/3 秒实时预览），"
+                    "即可在控制台直接观察后台游戏画面；最小化到托盘时会自动暂停抓图省资源。"
+                ),
+                target_getter=lambda: dp.preview_card,
+                before_show=go_dash,
+                padding=6,
+                radius=12,
+            ),
+            CoachMarkStep(
+                title="第六步：一键脱敏反馈与更多设置",
+                description=(
+                    "使用中遇到识别异常，点左下角「反馈」即可一键提交自动脱敏后的诊断日志；"
+                    "下方「设置」可调整满仓通知、自动更新与关闭行为，也可随时重看本新手引导。"
+                ),
+                target_getter=_nav_feedback_widget,
+                before_show=go_dash,
+                padding=8,
+                radius=10,
+            ),
+        ]
+
+    def start_onboarding(self) -> None:
+        if self._coach_overlay is not None:
+            try:
+                self._coach_overlay.close()
+            except Exception:
+                pass
+            self._coach_overlay = None
+        self.switchTo(self.dashboard_page)
+        overlay = CoachMarksOverlay(self, self._build_onboarding_steps())
+        overlay.finished.connect(self._on_onboarding_finished)
+        self._coach_overlay = overlay
+        overlay.start()
+
+    def _on_onboarding_finished(self, completed: bool) -> None:
+        self._coach_overlay = None
+        self.state.save_gui_settings({"onboarding_completed": True})
+        if completed:
+            self._show_toast("success", "新手引导完成", "祝你特勤处日进斗金！后续可随时在「设置 → 新手引导」重看。")
+
+    def _on_update_check_finished(self, info: UpdateInfo, manual: bool) -> None:
+        if not info.is_update_available:
+            if manual:
+                self._show_toast("success", "已是最新版本", f"当前版本 v{info.current_version} 已经是最新版本。")
+            return
+
+        if manual:
+            self._open_update_dialog(info)
+            return
+
+        # 静默检查发现新版本：在右上角弹出可交互 InfoBar，不强行打断当前操作
+        bar = InfoBar.info(
+            title=f"发现新版本 {info.tag_name}",
+            content=f"当前 v{info.current_version}，可点击查看更新内容并一键升级",
+            orient=Qt.Orientation.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=12000,
+            parent=self,
+        )
+        btn = PushButton("查看更新", bar)
+        btn.clicked.connect(lambda: (bar.close(), self._open_update_dialog(info)))
+        bar.addWidget(btn)
+        bar.show()
+
+    def _on_update_check_failed(self, err: str, manual: bool) -> None:
+        if manual:
+            self._show_toast("warning", "检查更新失败", f"无法连接 GitHub Releases：{err}")
+
+    def _open_update_dialog(self, info: UpdateInfo) -> None:
+        gs = self.state.gui_settings
+        dlg = UpdateDialog(
+            info,
+            mirror_mode=str(gs.get("update_mirror_mode", "auto")),
+            custom_mirror=str(gs.get("update_mirror_url", "")),
+            parent=self,
+        )
+        dlg.apply_requested.connect(self._apply_update_and_quit)
+        dlg.exec()
+
+    def _apply_update_and_quit(self, apply_mode: str, payload_path: str) -> None:
+        try:
+            self._force_quit = True
+            if self.state.is_running:
+                self.state.stop_maa_task()
+            self.tray_icon.hide()
+            path = Path(payload_path)
+            if apply_mode == "installer":
+                launch_installer_update(path)
+            else:
+                launch_portable_update_script(path)
+            QApplication.quit()
+        except Exception as exc:
+            self._force_quit = False
+            self.tray_icon.show()
+            self._show_toast("error", "应用更新失败", str(exc))
 
     def _apply_theme(self, mode: str) -> None:
         if mode == "light":

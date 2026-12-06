@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
+    CheckBox,
     ComboBox,
     FluentIcon,
     LineEdit,
@@ -56,6 +57,7 @@ class SettingsPage(ScrollArea):
     """自动化参数、满仓通知与界面外观设置页。"""
 
     theme_changed = Signal(str)  # dark | light | auto
+    replay_onboarding_requested = Signal()
 
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -157,8 +159,8 @@ class SettingsPage(ScrollArea):
 
         layout.addWidget(grp_notify)
 
-        # === Group 3: Appearance & Tray ===
-        grp_ui = SettingCardGroup("外观与系统托盘", container)
+        # === Group 3: Appearance, Tray & Update ===
+        grp_ui = SettingCardGroup("外观、托盘与软件更新", container)
 
         c_theme = SettingsRowCard("界面主题模式", "支持 Windows 11 原生深色 / 浅色与跟随系统主题", container)
         self.combo_theme = ComboBox(c_theme)
@@ -180,6 +182,22 @@ class SettingsPage(ScrollArea):
         grp_ui.addSettingCard(c_tray)
         self._cards.append(c_tray)
 
+        c_upd = SettingsRowCard(
+            f"软件更新（当前 v{self.state.current_version}）",
+            "自动检测 GitHub 新版本；便携版优先下载约 1-2 MB 增量热更包，保留个人配置与云游戏登录态",
+            container,
+        )
+        self.chk_auto_update = CheckBox("启动检查", c_upd)
+        self.combo_mirror = ComboBox(c_upd)
+        self.combo_mirror.addItems(["自动加速 (推荐)", "GitHub 直连"])
+        self.combo_mirror.setFixedWidth(145)
+        self.btn_check_update = PushButton(FluentIcon.SYNC, "检查更新", c_upd)
+        c_upd.add_control(self.chk_auto_update)
+        c_upd.add_control(self.combo_mirror)
+        c_upd.add_control(self.btn_check_update)
+        grp_ui.addSettingCard(c_upd)
+        self._cards.append(c_upd)
+
         layout.addWidget(grp_ui)
 
         # Shortcuts + Auto-save status bar
@@ -187,9 +205,11 @@ class SettingsPage(ScrollArea):
         bot.setSpacing(10)
         self.btn_open_root = PushButton(FluentIcon.FOLDER, "打开项目目录", container)
         self.btn_open_caps = PushButton(FluentIcon.PHOTO, "打开截图目录", container)
+        self.btn_replay_guide = PushButton(FluentIcon.HELP, "新手引导", container)
         self.autosave_hint = CaptionLabel("所有设置修改后自动保存", container)
         bot.addWidget(self.btn_open_root)
         bot.addWidget(self.btn_open_caps)
+        bot.addWidget(self.btn_replay_guide)
         bot.addStretch(1)
         bot.addWidget(self.autosave_hint)
         layout.addLayout(bot)
@@ -232,6 +252,8 @@ class SettingsPage(ScrollArea):
             theme_map = {"dark": 0, "light": 1, "auto": 2}
             self.combo_theme.setCurrentIndex(theme_map.get(str(gs.get("theme", "dark")), 0))
             self._sync_close_action_combo(gs)
+            self.chk_auto_update.setChecked(bool(gs.get("auto_check_update", True)))
+            self.combo_mirror.setCurrentIndex(1 if str(gs.get("update_mirror_mode", "auto")) == "direct" else 0)
 
             self.sw_auto_exit.setChecked(bool(ucfg.get("auto_exit_cloud_on_wait", True)))
             self.spin_keepalive.setValue(int(ucfg.get("cloud_keepalive_interval") or 180))
@@ -254,10 +276,16 @@ class SettingsPage(ScrollArea):
 
         self.combo_theme.currentIndexChanged.connect(self._on_theme_selected)
         self.combo_close_action.currentIndexChanged.connect(self._on_close_action_selected)
+        self.chk_auto_update.stateChanged.connect(self._on_auto_update_toggled)
+        self.combo_mirror.currentIndexChanged.connect(self._on_mirror_selected)
+        self.btn_check_update.clicked.connect(self._on_manual_check_update)
+        self.state.update_check_finished.connect(self._on_update_check_done)
+        self.state.update_check_failed.connect(self._on_update_check_done)
         self.state.settings_updated.connect(self._sync_close_action_combo)
 
         self.btn_open_root.clicked.connect(lambda: os.startfile(str(PROJECT_ROOT)))
         self.btn_open_caps.clicked.connect(self._open_captures_dir)
+        self.btn_replay_guide.clicked.connect(self.replay_onboarding_requested.emit)
 
     def _mark_saved(self) -> None:
         self.autosave_hint.setText("✓ 已自动保存")
@@ -328,6 +356,28 @@ class SettingsPage(ScrollArea):
         action = {0: "ask", 1: "tray", 2: "exit"}.get(idx, "ask")
         self.state.save_gui_settings({"close_action": action})
         self._mark_saved()
+
+    def _on_auto_update_toggled(self, _state: int) -> None:
+        if self._loading:
+            return
+        self.state.save_gui_settings({"auto_check_update": bool(self.chk_auto_update.isChecked())})
+        self._mark_saved()
+
+    def _on_mirror_selected(self, idx: int) -> None:
+        if self._loading:
+            return
+        mode = "direct" if idx == 1 else "auto"
+        self.state.save_gui_settings({"update_mirror_mode": mode})
+        self._mark_saved()
+
+    def _on_manual_check_update(self) -> None:
+        self.btn_check_update.setEnabled(False)
+        self.btn_check_update.setText("检查中...")
+        self.state.check_for_updates(manual=True)
+
+    def _on_update_check_done(self, *_args) -> None:
+        self.btn_check_update.setEnabled(True)
+        self.btn_check_update.setText("检查更新")
 
     def refresh_theme(self) -> None:
         for c in self._cards:

@@ -4,6 +4,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
+from PySide6.QtCore import Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
@@ -26,6 +27,8 @@ from gui.theme import surface_palette
 class LogPage(QWidget):
     """运行日志页面（面向普通用户的清晰动态 + 可选切换详细调试日志 + 全量时间戳）。"""
 
+    feedback_requested = Signal()
+
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.state = state
@@ -45,9 +48,11 @@ class LogPage(QWidget):
         title_col.addWidget(self.sub_lbl)
         top.addLayout(title_col, 1)
 
+        self.btn_feedback = PushButton(getattr(FluentIcon, "FEEDBACK", FluentIcon.CHAT), "反馈问题", self)
         self.btn_open_dir = PushButton(FluentIcon.FOLDER, "打开日志目录", self)
         self.btn_export = PushButton(FluentIcon.SAVE, "导出日志", self)
         self.btn_clear = PushButton(FluentIcon.DELETE, "清空", self)
+        top.addWidget(self.btn_feedback)
         top.addWidget(self.btn_open_dir)
         top.addWidget(self.btn_export)
         top.addWidget(self.btn_clear)
@@ -89,6 +94,7 @@ class LogPage(QWidget):
         self.state.log_entry_received.connect(self._on_entry)
         self.search_edit.textChanged.connect(self._rerender)
         self.chk_verbose.stateChanged.connect(self._rerender)
+        self.btn_feedback.clicked.connect(self.feedback_requested.emit)
         self.btn_clear.clicked.connect(self._on_clear)
         self.btn_export.clicked.connect(self._on_export)
         self.btn_open_dir.clicked.connect(self._on_open_dir)

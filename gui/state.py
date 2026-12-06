@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import json
 import os
 import re
@@ -13,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QThread, QTimer, Signal
+from PySide6.QtGui import QImage
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedSeq
 
@@ -33,6 +36,7 @@ from agent.profit_service import (
     load_persisted_excludes,
     sync_plan_to_user_config,
 )
+from agent.updater import UpdateInfo, check_for_updates, get_current_version
 from gui.log_formatter import LogEntry, format_log_entry
 
 
@@ -54,6 +58,28 @@ def load_release_info() -> tuple[bool, str]:
         pass
     return False, "dev"
 
+PREVIEW_REFRESH_PRESETS: tuple[tuple[int, str], ...] = (
+    (333, "每 1/3 秒（实时）"),
+    (1000, "每秒 1 次"),
+    (5000, "每 5 秒 1 次"),
+    (10000, "每 10 秒 1 次"),
+)
+_PREVIEW_PRESET_MS_SET = {ms for ms, _ in PREVIEW_REFRESH_PRESETS}
+
+
+def normalize_preview_interval_ms(gui_settings: dict[str, Any]) -> int:
+    """将配置中的预览间隔规范到合法预设毫秒值（兼容旧版秒级 preview_refresh_interval）。"""
+    raw_ms = gui_settings.get("preview_refresh_interval_ms")
+    if isinstance(raw_ms, (int, float)) and int(raw_ms) in _PREVIEW_PRESET_MS_SET:
+        return int(raw_ms)
+    raw_sec = gui_settings.get("preview_refresh_interval")
+    if isinstance(raw_sec, (int, float)) and raw_sec > 0:
+        ms_val = int(round(float(raw_sec) * 1000))
+        # 映射到最接近的预设项
+        return min((ms for ms, _ in PREVIEW_REFRESH_PRESETS), key=lambda p: abs(p - ms_val))
+    return 5000
+
+
 DEFAULT_GUI_SETTINGS: dict[str, Any] = {
     "env": "prod",
     "controller": "auto",
@@ -65,7 +91,11 @@ DEFAULT_GUI_SETTINGS: dict[str, Any] = {
     "accent_color": "#00C896",
     "close_action": "ask",  # ask | tray | exit
     "preview_auto_refresh": False,
-    "preview_refresh_interval": 5,
+    "preview_refresh_interval_ms": 5000,
+    "auto_check_update": True,
+    "update_mirror_mode": "auto",  # auto | direct | custom
+    "update_mirror_url": "",
+    "onboarding_completed": False,
 }
 
 
@@ -123,6 +153,151 @@ def _utf8_subprocess_env() -> dict[str, str]:
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
     return env
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class _BITMAPINFO(ctypes.Structure):
+    _fields_ = [
+        ("bmiHeader", _BITMAPINFOHEADER),
+        ("bmiColors", wintypes.DWORD * 3),
+    ]
+
+
+def _find_preview_hwnd(env_name: str, controller: str) -> int:
+    """使用 Win32 EnumWindows 极速定位当前目标云游戏/本地客户端窗口句柄。"""
+    user32 = ctypes.windll.user32
+    if controller == "native":
+        cls_pat = re.compile(r"^UnrealWindow$")
+        title_pat = re.compile(r"三角洲行动")
+    else:
+        cls_pat = re.compile(r"^MaaEnd\.CloudShell$")
+        title_pat = re.compile(r"^DeltaForce CloudShell \[DEV\]$" if env_name == "dev" else r"^DeltaForce CloudShell$")
+
+    found = 0
+    enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd: int, _lparam: int) -> bool:
+        nonlocal found
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        cls_buf = ctypes.create_unicode_buffer(256)
+        title_buf = ctypes.create_unicode_buffer(512)
+        user32.GetClassNameW(hwnd, cls_buf, 256)
+        user32.GetWindowTextW(hwnd, title_buf, 512)
+        if cls_pat.search(cls_buf.value) and title_pat.search(title_buf.value):
+            found = int(hwnd)
+            return False
+        return True
+
+    user32.EnumWindows(enum_proc_t(_cb), 0)
+    return found
+
+
+def _capture_hwnd_to_qimage(hwnd: int) -> QImage | None:
+    """使用 Win32 PrintWindow(PW_RENDERFULLCONTENT) 毫秒级后台内存抓帧（零子进程、零写盘、无 GDI 泄漏）。"""
+    if not hwnd:
+        return None
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    if user32.IsIconic(hwnd):
+        return None
+
+    rect = wintypes.RECT()
+    if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+        return None
+    w = int(rect.right - rect.left)
+    h = int(rect.bottom - rect.top)
+    if w < 64 or h < 64:
+        return None
+
+    hwnd_dc = user32.GetDC(hwnd)
+    if not hwnd_dc:
+        return None
+    mem_dc = 0
+    bmp = 0
+    old_obj = 0
+    try:
+        mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
+        if not mem_dc:
+            return None
+        bmp = gdi32.CreateCompatibleBitmap(hwnd_dc, w, h)
+        if not bmp:
+            return None
+        old_obj = gdi32.SelectObject(mem_dc, bmp)
+
+        # PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2) = 3；兼容 WebView2 硬件合成内容
+        ok = user32.PrintWindow(hwnd, mem_dc, 3)
+        if not ok:
+            ok = user32.PrintWindow(hwnd, mem_dc, 2)
+        if not ok:
+            return None
+
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h  # 顶向下扫描，避免图像倒置
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = 0  # BI_RGB
+
+        buf = ctypes.create_string_buffer(w * h * 4)
+        lines = gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
+        if lines != h:
+            return None
+
+        # .copy() 深拷贝脱离临时 buffer 生命周期，确保跨线程安全传递到主线程 UI
+        img = QImage(buf.raw, w, h, w * 4, QImage.Format.Format_RGB32).copy()
+        return img if not img.isNull() else None
+    finally:
+        if old_obj and mem_dc:
+            gdi32.SelectObject(mem_dc, old_obj)
+        if bmp:
+            gdi32.DeleteObject(bmp)
+        if mem_dc:
+            gdi32.DeleteDC(mem_dc)
+        if hwnd_dc:
+            user32.ReleaseDC(hwnd, hwnd_dc)
+
+
+class FastPreviewWorker(QThread):
+    """用于自动实时预览的进程内极速内存抓帧线程（支持 3 FPS / 333ms 实时更新且零磁盘写入）。"""
+
+    frame_ready = Signal(object)  # QImage
+    failed = Signal(str)
+
+    def __init__(self, env_name: str, controller: str, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.env_name = env_name
+        self.controller = controller
+
+    def run(self) -> None:
+        try:
+            hwnd = _find_preview_hwnd(self.env_name, self.controller)
+            if not hwnd:
+                self.failed.emit("未检测到目标窗口")
+                return
+            img = _capture_hwnd_to_qimage(hwnd)
+            if img is None:
+                self.failed.emit("后台抓帧失败")
+                return
+            self.frame_ready.emit(img)
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 class CaptureWorker(QThread):
@@ -214,6 +389,33 @@ class WebhookTestWorker(QThread):
             self.done.emit(False, f"发送失败: {exc}")
 
 
+class UpdateCheckWorker(QThread):
+    found_info = Signal(object, bool)  # UpdateInfo, manual
+    failed = Signal(str, bool)  # error, manual
+
+    def __init__(
+        self,
+        manual: bool = False,
+        mirror_mode: str = "auto",
+        custom_mirror: str = "",
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.manual = manual
+        self.mirror_mode = mirror_mode
+        self.custom_mirror = custom_mirror
+
+    def run(self) -> None:
+        try:
+            info = check_for_updates(
+                mirror_mode=self.mirror_mode,
+                custom_mirror=self.custom_mirror,
+            )
+            self.found_info.emit(info, self.manual)
+        except Exception as exc:
+            self.failed.emit(str(exc), self.manual)
+
+
 class AppState(QObject):
     """全局业务状态与进程编排中心。"""
 
@@ -225,12 +427,18 @@ class AppState(QObject):
     excludes_updated = Signal(dict)
     stash_alert_updated = Signal(dict)
     screenshot_updated = Signal(str)
+    screenshot_image_updated = Signal(object)  # QImage (实时内存预览帧，零写盘)
     settings_updated = Signal(dict)
     toast_requested = Signal(str, str, str)  # level(info|success|warning|error), title, content
+    update_check_finished = Signal(object, bool)  # UpdateInfo, manual
+    update_check_failed = Signal(str, bool)  # err, manual
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.is_release_mode, self.app_version = load_release_info()
+        self.current_version: str = get_current_version()
+        self.latest_update_info: UpdateInfo | None = None
+        self._update_checking: bool = False
         self.static_cfg = load_static_config()
         self.gui_settings = self._load_gui_settings()
         self.profit_plan: dict[str, Any] = load_cached_profit_plan() or {}
@@ -247,6 +455,7 @@ class AppState(QObject):
         self._capture_in_flight: bool = False
         self._window_visible: bool = True
         self._workers: list[QThread] = []
+        self._raw_log_history: list[str] = []
 
         self._load_bench_state()
         self.log_received.connect(self._on_raw_log_received)
@@ -440,8 +649,8 @@ class AppState(QObject):
 
     def _sync_preview_timer(self) -> None:
         enabled = bool(self.gui_settings.get("preview_auto_refresh", False))
-        interval_sec = max(2, min(120, int(self.gui_settings.get("preview_refresh_interval", 5))))
-        self._preview_timer.setInterval(interval_sec * 1000)
+        interval_ms = normalize_preview_interval_ms(self.gui_settings)
+        self._preview_timer.setInterval(interval_ms)
         if enabled and self._window_visible:
             if not self._preview_timer.isActive():
                 self._preview_timer.start()
@@ -452,7 +661,28 @@ class AppState(QObject):
     def _on_preview_timer_tick(self) -> None:
         if not self._window_visible or self._capture_in_flight:
             return
-        self.capture_now(silent=True)
+        self.capture_preview_frame()
+
+    def capture_preview_frame(self) -> None:
+        """极速内存抓帧，专为自动刷新预览设计（支持 1/3 秒实时刷新，不写盘、不启子进程）。"""
+        if self._capture_in_flight:
+            return
+        self._capture_in_flight = True
+        env = str(self.gui_settings.get("env", "prod"))
+        ctrl = str(self.gui_settings.get("controller", "auto"))
+        worker = FastPreviewWorker(env, ctrl, parent=self)
+        self._track_worker(worker)
+
+        def on_frame(img: QImage) -> None:
+            self._capture_in_flight = False
+            self.screenshot_image_updated.emit(img)
+
+        def on_err(_err: str) -> None:
+            self._capture_in_flight = False
+
+        worker.frame_ready.connect(on_frame)
+        worker.failed.connect(on_err)
+        worker.start()
 
     def capture_now(self, *, silent: bool = False) -> None:
         if self._capture_in_flight:
@@ -793,7 +1023,42 @@ class AppState(QObject):
             self.stash_alert_updated.emit({})
 
     def _on_raw_log_received(self, raw_line: str) -> None:
-        self.log_entry_received.emit(format_log_entry(raw_line))
+        entry = format_log_entry(raw_line)
+        self._raw_log_history.append(f"[{entry.timestamp}] {entry.raw_text}")
+        if len(self._raw_log_history) > 2500:
+            self._raw_log_history = self._raw_log_history[-2000:]
+        self.log_entry_received.emit(entry)
+
+    def get_raw_log_history(self) -> list[str]:
+        return list(self._raw_log_history)
+
+    def check_for_updates(self, *, manual: bool = False) -> None:
+        """异步检查 GitHub 最新版本。"""
+        if self._update_checking:
+            if manual:
+                self.toast_requested.emit("info", "检查更新", "正在检查最新版本，请稍候...")
+            return
+        self._update_checking = True
+        worker = UpdateCheckWorker(
+            manual=manual,
+            mirror_mode=str(self.gui_settings.get("update_mirror_mode", "auto")),
+            custom_mirror=str(self.gui_settings.get("update_mirror_url", "")),
+            parent=self,
+        )
+
+        def _on_ok(info: UpdateInfo, is_manual: bool) -> None:
+            self._update_checking = False
+            self.latest_update_info = info
+            self.update_check_finished.emit(info, is_manual)
+
+        def _on_err(err: str, is_manual: bool) -> None:
+            self._update_checking = False
+            self.update_check_failed.emit(err, is_manual)
+
+        worker.found_info.connect(_on_ok)
+        worker.failed.connect(_on_err)
+        self._track_worker(worker)
+        worker.start()
 
     def _track_worker(self, worker: QThread) -> None:
         self._workers.append(worker)
