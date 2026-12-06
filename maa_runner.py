@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
+import subprocess
 import sys
+import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +28,15 @@ from cdp_controller import CdpCloudController
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 RESOURCE_DIR = PROJECT_ROOT / "resource"
+
+AUTO_LAUNCH_TASKS = {
+    "CloudStartEntry",
+    "EnterBlackSiteEntry",
+    "BlackSiteAutoCraftEntry",
+    "BlackSiteCraftLoopEntry",
+    "BlackSiteProfitCraftEntry",
+    "BlackSiteProfitLoopEntry",
+}
 
 
 class StaticImageController(CustomController):
@@ -95,12 +108,37 @@ def find_target_hwnd(class_regex: str, window_regex: str) -> tuple[int, str, str
     for w in windows:
         if cls_pat.search(w.class_name) and win_pat.search(w.window_name):
             return w.hwnd, w.class_name, w.window_name
-    for w in windows:
-        if cls_pat.search(w.class_name):
-            return w.hwnd, w.class_name, w.window_name
     raise RuntimeError(
         f"未找到目标窗口 (class_regex={class_regex!r}, window_regex={window_regex!r})。\n"
         "请先在 GUI 中点击「启动云游戏外壳」，或运行 scripts/launch_start_cloud.bat。"
+    )
+
+
+def _cdp_page_ready(port: int) -> bool:
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        raw = opener.open(f"http://127.0.0.1:{port}/json/list", timeout=1.5).read().decode("utf-8")
+        targets = json.loads(raw)
+        return any(t.get("type") == "page" and t.get("webSocketDebuggerUrl") for t in targets)
+    except Exception:
+        return False
+
+
+def _launch_cloud_shell_process(env_name: str, debug_port: int | None = None) -> None:
+    cmd = [
+        sys.executable,
+        "-X",
+        "utf8",
+        str(PROJECT_ROOT / "launch_cloud_shell.py"),
+        "--env",
+        env_name,
+    ]
+    if debug_port is not None:
+        cmd.extend(["--debug-port", str(debug_port)])
+    subprocess.Popen(
+        cmd,
+        cwd=str(PROJECT_ROOT),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
 
@@ -111,13 +149,45 @@ def create_controller(args: argparse.Namespace):
         return ctrl
 
     ctrl_mode = args.controller or ("cdp" if args.env == "dev" else "cloud")
+    should_auto_launch = (
+        args.task in AUTO_LAUNCH_TASKS
+        and not args.dry_run
+        and not getattr(args, "no_auto_launch", False)
+    )
 
     if ctrl_mode == "cdp":
+        if not _cdp_page_ready(args.cdp_port) and should_auto_launch:
+            print(f"[Runner][{args.env.upper()}] 未检测到 CDP 云游戏外壳 (127.0.0.1:{args.cdp_port})，正在自动启动 (1280x720)...")
+            _launch_cloud_shell_process(args.env, debug_port=args.cdp_port)
+            deadline = time.time() + 25.0
+            while time.time() < deadline:
+                if _cdp_page_ready(args.cdp_port):
+                    break
+                time.sleep(0.5)
+            time.sleep(3.0)
         print(f"[Runner][{args.env.upper()}] 使用 CDP 控制器连接 127.0.0.1:{args.cdp_port}")
         ctrl = CdpCloudController(host="127.0.0.1", port=args.cdp_port)
     elif ctrl_mode == "cloud":
         win_regex = r"^DeltaForce CloudShell \[DEV\]$" if args.env == "dev" else r"^DeltaForce CloudShell$"
-        hwnd, cls, title = find_target_hwnd(r"^MaaEnd\.CloudShell$", win_regex)
+        try:
+            hwnd, cls, title = find_target_hwnd(r"^MaaEnd\.CloudShell$", win_regex)
+        except RuntimeError:
+            if not should_auto_launch:
+                raise
+            print(f"[Runner][{args.env.upper()}] 未检测到云游戏外壳窗口，正在自动启动 (1280x720)...")
+            _launch_cloud_shell_process(args.env)
+            hwnd = cls = title = None
+            deadline = time.time() + 25.0
+            while time.time() < deadline:
+                try:
+                    hwnd, cls, title = find_target_hwnd(r"^MaaEnd\.CloudShell$", win_regex)
+                    break
+                except RuntimeError:
+                    time.sleep(0.5)
+            if hwnd is None:
+                raise RuntimeError("自动启动云游戏外壳超时，请检查 cloud-shell/maaend-cloud.exe 是否正常运行。")
+            print(f"[Runner][{args.env.upper()}] 云游戏外壳已启动，等待页面加载...")
+            time.sleep(3.0)
         print(f"[Runner][{args.env.upper()}] 已匹配云游戏外壳窗口: HWND={hwnd}, class={cls!r}, title={title!r}")
         ctrl = Win32Controller(
             hWnd=hwnd,
@@ -175,6 +245,8 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="仅识别状态，不执行点击与制造")
     parser.add_argument("--loop", action="store_true", help="持续循环挂机模式（含后台保活）")
     parser.add_argument("--keepalive", type=int, default=180, help="云游戏保活间隔秒数 (默认: 180)")
+    parser.add_argument("--no-auto-exit", action="store_true", help="循环等待期间不自动退出云游戏（保持在线保活）")
+    parser.add_argument("--no-auto-launch", action="store_true", help="未检测到云游戏外壳时不自动拉起浏览器")
     parser.add_argument("--save-draw", action="store_true", help="强制开启 MaaFramework 识别可视化调试图")
     parser.add_argument("--no-save-draw", action="store_true", help="强制关闭识别可视化调试图")
     parser.add_argument("--test-image", default="", help="使用本地静态截图离线验证 Pipeline 与 OCR")
@@ -225,18 +297,20 @@ def main() -> int:
     ):
         use_profit = bool(args.profit or args.task in ("BlackSiteProfitCraftEntry", "BlackSiteProfitLoopEntry"))
         is_loop = bool(args.loop or args.task in ("BlackSiteCraftLoopEntry", "BlackSiteProfitLoopEntry"))
-        pipeline_override[args.task] = {
-            "custom_action_param": {
-                "dry_run": bool(args.dry_run or bool(args.test_image)),
-                "loop": is_loop and not args.dry_run and not args.test_image,
-                "use_profit_plan": use_profit,
-                "refresh_profit": use_profit,
-                "profit_level": args.level,
-                "profit_top_n": 5,
-                "profit_min_hourly": 0,
-                "keepalive_interval": int(args.keepalive),
-            }
+        ctrl_mode = args.controller or ("cdp" if args.env == "dev" else "cloud")
+        cap_param: dict[str, Any] = {
+            "dry_run": bool(args.dry_run or bool(args.test_image)),
+            "loop": is_loop and not args.dry_run and not args.test_image,
+            "use_profit_plan": use_profit,
+            "refresh_profit": use_profit,
+            "profit_level": args.level,
+            "profit_top_n": 5,
+            "profit_min_hourly": 0,
+            "keepalive_interval": int(args.keepalive),
         }
+        if args.no_auto_exit or ctrl_mode == "native":
+            cap_param["auto_exit_cloud_on_wait"] = False
+        pipeline_override[args.task] = {"custom_action_param": cap_param}
 
     print(f"[Runner][{args.env.upper()}] 开始执行任务: {args.task} (override={pipeline_override})")
     job = tasker.post_task(args.task, pipeline_override)

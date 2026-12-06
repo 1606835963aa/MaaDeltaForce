@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     CaptionLabel,
@@ -10,12 +10,12 @@ from qfluentwidgets import (
     ComboBox,
     FluentIcon,
     LineEdit,
-    PrimaryPushButton,
     PushButton,
     ScrollArea,
     SettingCardGroup,
     SpinBox,
     StrongBodyLabel,
+    SubtitleLabel,
     SwitchButton,
     TitleLabel,
 )
@@ -30,13 +30,13 @@ class SettingsRowCard(CardWidget):
 
     def __init__(self, title: str, desc: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(64)
+        self.setMinimumHeight(48)
         self.h_layout = QHBoxLayout(self)
-        self.h_layout.setContentsMargins(18, 12, 18, 12)
-        self.h_layout.setSpacing(14)
+        self.h_layout.setContentsMargins(16, 7, 16, 7)
+        self.h_layout.setSpacing(12)
 
         left = QVBoxLayout()
-        left.setSpacing(2)
+        left.setSpacing(1)
         self.title_lbl = StrongBodyLabel(title, self)
         self.desc_lbl = CaptionLabel(desc, self)
         self.desc_lbl.setWordWrap(True)
@@ -69,10 +69,10 @@ class SettingsPage(ScrollArea):
         self.setWidget(container)
 
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(28, 22, 28, 28)
-        layout.setSpacing(18)
+        layout.setContentsMargins(22, 14, 22, 16)
+        layout.setSpacing(10)
 
-        layout.addWidget(TitleLabel("系统设置", container))
+        layout.addWidget(SubtitleLabel("系统设置", container))
         self._cards: list[SettingsRowCard] = []
 
         # === Group 1: Automation & Controller ===
@@ -103,7 +103,17 @@ class SettingsPage(ScrollArea):
         else:
             self.spin_cdp.hide()
 
-        c_keep = SettingsRowCard("云游戏保活间隔（秒）", "循环等待制造期间定期发送后台防踢悬停，防止云游戏闲置断线", container)
+        c_auto_exit = SettingsRowCard(
+            "等待期间自动退出云游戏（省时长）",
+            "收菜制造后若距下次完工 ≥ 10 分钟，自动退出云游戏省时长，并在完工前 2.5 分钟自动重启收菜",
+            container,
+        )
+        self.sw_auto_exit = SwitchButton(c_auto_exit)
+        c_auto_exit.add_control(self.sw_auto_exit)
+        grp_auto.addSettingCard(c_auto_exit)
+        self._cards.append(c_auto_exit)
+
+        c_keep = SettingsRowCard("云游戏保活间隔（秒）", "短时等待或未开启自动退出时定期发送后台悬停，防止云游戏闲置断线", container)
         self.spin_keepalive = SpinBox(c_keep)
         self.spin_keepalive.setRange(30, 1800)
         self.spin_keepalive.setSingleStep(30)
@@ -158,90 +168,179 @@ class SettingsPage(ScrollArea):
         grp_ui.addSettingCard(c_theme)
         self._cards.append(c_theme)
 
-        c_tray = SettingsRowCard("关闭窗口时最小化到系统托盘", "挂机时点击右上角关闭按钮将隐藏到右下角托盘继续后台运行", container)
-        self.sw_tray = SwitchButton(c_tray)
-        c_tray.add_control(self.sw_tray)
+        c_tray = SettingsRowCard(
+            "点击关闭按钮时的行为",
+            "可选择每次询问、驻留后台系统托盘或直接退出应用",
+            container,
+        )
+        self.combo_close_action = ComboBox(c_tray)
+        self.combo_close_action.addItems(["每次询问 (默认)", "驻留后台托盘", "直接退出应用"])
+        self.combo_close_action.setFixedWidth(180)
+        c_tray.add_control(self.combo_close_action)
         grp_ui.addSettingCard(c_tray)
         self._cards.append(c_tray)
 
         layout.addWidget(grp_ui)
 
-        # Save + Shortcuts bar
+        # Shortcuts + Auto-save status bar
         bot = QHBoxLayout()
         bot.setSpacing(10)
-        self.btn_save_all = PrimaryPushButton(FluentIcon.SAVE, "保存全部设置", container)
         self.btn_open_root = PushButton(FluentIcon.FOLDER, "打开项目目录", container)
         self.btn_open_caps = PushButton(FluentIcon.PHOTO, "打开截图目录", container)
-        bot.addWidget(self.btn_save_all)
+        self.autosave_hint = CaptionLabel("所有设置修改后自动保存", container)
         bot.addWidget(self.btn_open_root)
         bot.addWidget(self.btn_open_caps)
         bot.addStretch(1)
+        bot.addWidget(self.autosave_hint)
         layout.addLayout(bot)
         layout.addStretch(1)
+
+        self._loading = False
+        self._user_cfg_timer = QTimer(self)
+        self._user_cfg_timer.setSingleShot(True)
+        self._user_cfg_timer.setInterval(400)
+        self._user_cfg_timer.timeout.connect(self._flush_user_config)
+
+        self._cdp_timer = QTimer(self)
+        self._cdp_timer.setSingleShot(True)
+        self._cdp_timer.setInterval(350)
+        self._cdp_timer.timeout.connect(self._flush_cdp_port)
+
+        self._hint_reset_timer = QTimer(self)
+        self._hint_reset_timer.setSingleShot(True)
+        self._hint_reset_timer.setInterval(2000)
+        self._hint_reset_timer.timeout.connect(self._reset_autosave_hint)
 
         self._load_values()
         self._connect_signals()
         self.refresh_theme()
 
     def _load_values(self) -> None:
-        gs = self.state.gui_settings
-        ucfg = self.state.get_user_config()
+        self._loading = True
+        try:
+            gs = self.state.gui_settings
+            ucfg = self.state.get_user_config()
 
-        if self.state.is_release_mode:
-            self.combo_ctrl.setCurrentIndex(1 if str(gs.get("controller", "auto")) == "native" else 0)
-        else:
-            ctrl_map = {"auto": 0, "cloud": 1, "cdp": 2, "native": 3}
-            self.combo_ctrl.setCurrentIndex(ctrl_map.get(str(gs.get("controller", "auto")), 0))
-        self.spin_cdp.setValue(int(gs.get("cdp_port", 9229)))
-        self.sw_draw.setChecked(bool(gs.get("save_draw", False)))
+            if self.state.is_release_mode:
+                self.combo_ctrl.setCurrentIndex(1 if str(gs.get("controller", "auto")) == "native" else 0)
+            else:
+                ctrl_map = {"auto": 0, "cloud": 1, "cdp": 2, "native": 3}
+                self.combo_ctrl.setCurrentIndex(ctrl_map.get(str(gs.get("controller", "auto")), 0))
+            self.spin_cdp.setValue(int(gs.get("cdp_port", 9229)))
+            self.sw_draw.setChecked(bool(gs.get("save_draw", False)))
 
-        theme_map = {"dark": 0, "light": 1, "auto": 2}
-        self.combo_theme.setCurrentIndex(theme_map.get(str(gs.get("theme", "dark")), 0))
-        self.sw_tray.setChecked(bool(gs.get("minimize_to_tray", True)))
+            theme_map = {"dark": 0, "light": 1, "auto": 2}
+            self.combo_theme.setCurrentIndex(theme_map.get(str(gs.get("theme", "dark")), 0))
+            self._sync_close_action_combo(gs)
 
-        self.spin_keepalive.setValue(int(ucfg.get("cloud_keepalive_interval") or 180))
-        self.spin_retry.setValue(int(ucfg.get("stash_full_retry_interval") or 1800))
-        self.edit_webhook.setText(str(ucfg.get("notify_webhook_url") or ""))
+            self.sw_auto_exit.setChecked(bool(ucfg.get("auto_exit_cloud_on_wait", True)))
+            self.spin_keepalive.setValue(int(ucfg.get("cloud_keepalive_interval") or 180))
+            self.spin_retry.setValue(int(ucfg.get("stash_full_retry_interval") or 1800))
+            self.edit_webhook.setText(str(ucfg.get("notify_webhook_url") or ""))
+        finally:
+            self._loading = False
 
     def _connect_signals(self) -> None:
-        self.btn_save_all.clicked.connect(self._on_save_all)
+        self.combo_ctrl.currentIndexChanged.connect(self._on_ctrl_changed)
+        self.spin_cdp.valueChanged.connect(self._schedule_cdp_save)
+        self.sw_draw.checkedChanged.connect(self._on_draw_changed)
+
+        self.sw_auto_exit.checkedChanged.connect(self._flush_user_config)
+        self.spin_keepalive.valueChanged.connect(self._schedule_user_cfg_save)
+        self.spin_retry.valueChanged.connect(self._schedule_user_cfg_save)
+        self.edit_webhook.textChanged.connect(self._schedule_user_cfg_save)
+        self.edit_webhook.editingFinished.connect(self._flush_user_config)
         self.btn_test_wh.clicked.connect(lambda: self.state.test_webhook(self.edit_webhook.text()))
+
         self.combo_theme.currentIndexChanged.connect(self._on_theme_selected)
+        self.combo_close_action.currentIndexChanged.connect(self._on_close_action_selected)
+        self.state.settings_updated.connect(self._sync_close_action_combo)
+
         self.btn_open_root.clicked.connect(lambda: os.startfile(str(PROJECT_ROOT)))
         self.btn_open_caps.clicked.connect(self._open_captures_dir)
 
-    def refresh_theme(self) -> None:
-        for c in self._cards:
-            c.refresh_theme()
+    def _mark_saved(self) -> None:
+        self.autosave_hint.setText("✓ 已自动保存")
+        self.autosave_hint.setStyleSheet("color: #34D399; font-weight: 600;")
+        self._hint_reset_timer.start()
 
-    def _on_theme_selected(self, idx: int) -> None:
-        mode = {0: "dark", 1: "light", 2: "auto"}.get(idx, "dark")
-        self.state.save_gui_settings({"theme": mode})
-        self.theme_changed.emit(mode)
+    def _reset_autosave_hint(self) -> None:
+        pal = surface_palette()
+        self.autosave_hint.setText("所有设置修改后自动保存")
+        self.autosave_hint.setStyleSheet(f"color: {pal['muted']};")
 
-    def _on_save_all(self) -> None:
+    def _sync_close_action_combo(self, gs: dict) -> None:
+        close_map = {"ask": 0, "tray": 1, "exit": 2}
+        idx = close_map.get(str(gs.get("close_action", "ask")), 0)
+        self.combo_close_action.blockSignals(True)
+        self.combo_close_action.setCurrentIndex(idx)
+        self.combo_close_action.blockSignals(False)
+
+    def _on_ctrl_changed(self, idx: int) -> None:
+        if self._loading:
+            return
         if self.state.is_release_mode:
-            ctrl = "native" if self.combo_ctrl.currentIndex() == 1 else "cloud"
+            ctrl = "native" if idx == 1 else "cloud"
         else:
-            ctrl = {0: "auto", 1: "cloud", 2: "cdp", 3: "native"}.get(self.combo_ctrl.currentIndex(), "auto")
-        theme_mode = {0: "dark", 1: "light", 2: "auto"}.get(self.combo_theme.currentIndex(), "dark")
-        self.state.save_gui_settings(
-            {
-                "controller": ctrl,
-                "cdp_port": int(self.spin_cdp.value()),
-                "save_draw": bool(self.sw_draw.isChecked()),
-                "theme": theme_mode,
-                "minimize_to_tray": bool(self.sw_tray.isChecked()),
-            }
-        )
+            ctrl = {0: "auto", 1: "cloud", 2: "cdp", 3: "native"}.get(idx, "auto")
+        self.state.save_gui_settings({"controller": ctrl})
+        self._mark_saved()
+
+    def _schedule_cdp_save(self, _val: int) -> None:
+        if self._loading:
+            return
+        self._cdp_timer.start()
+
+    def _flush_cdp_port(self) -> None:
+        if self._loading:
+            return
+        self.state.save_gui_settings({"cdp_port": int(self.spin_cdp.value())})
+        self._mark_saved()
+
+    def _on_draw_changed(self, checked: bool) -> None:
+        if self._loading:
+            return
+        self.state.save_gui_settings({"save_draw": bool(checked)})
+        self._mark_saved()
+
+    def _schedule_user_cfg_save(self, *_args) -> None:
+        if self._loading:
+            return
+        self._user_cfg_timer.start()
+
+    def _flush_user_config(self) -> None:
+        if self._loading:
+            return
+        self._user_cfg_timer.stop()
         self.state.save_user_config_fields(
             {
+                "auto_exit_cloud_on_wait": bool(self.sw_auto_exit.isChecked()),
                 "cloud_keepalive_interval": int(self.spin_keepalive.value()),
                 "stash_full_retry_interval": int(self.spin_retry.value()),
                 "notify_webhook_url": self.edit_webhook.text().strip(),
             }
         )
-        self.state.toast_requested.emit("success", "设置已保存", "自动化参数与界面配置已写入磁盘")
+        self._mark_saved()
+
+    def _on_close_action_selected(self, idx: int) -> None:
+        if self._loading:
+            return
+        action = {0: "ask", 1: "tray", 2: "exit"}.get(idx, "ask")
+        self.state.save_gui_settings({"close_action": action})
+        self._mark_saved()
+
+    def refresh_theme(self) -> None:
+        for c in self._cards:
+            c.refresh_theme()
+        self._reset_autosave_hint()
+
+    def _on_theme_selected(self, idx: int) -> None:
+        if self._loading:
+            return
+        mode = {0: "dark", 1: "light", 2: "auto"}.get(idx, "dark")
+        self.state.save_gui_settings({"theme": mode})
+        self.theme_changed.emit(mode)
+        self._mark_saved()
 
     def _open_captures_dir(self) -> None:
         env = str(self.state.gui_settings.get("env", "prod"))

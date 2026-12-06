@@ -15,12 +15,34 @@ from maa.controller import CustomController
 VK_TO_CDP_KEY: dict[int, tuple[str, str, int]] = {
     9: ("Tab", "Tab", 9),
     13: ("Enter", "Enter", 13),
+    16: ("Shift", "ShiftLeft", 16),
+    17: ("Control", "ControlLeft", 17),
+    18: ("Alt", "AltLeft", 18),
     27: ("Escape", "Escape", 27),
     32: (" ", "Space", 32),
     37: ("ArrowLeft", "ArrowLeft", 37),
     38: ("ArrowUp", "ArrowUp", 38),
     39: ("ArrowRight", "ArrowRight", 39),
     40: ("ArrowDown", "ArrowDown", 40),
+    160: ("Shift", "ShiftLeft", 16),
+    161: ("Shift", "ShiftRight", 16),
+    162: ("Control", "ControlLeft", 17),
+    163: ("Control", "ControlRight", 17),
+    164: ("Alt", "AltLeft", 18),
+    165: ("Alt", "AltRight", 18),
+}
+
+# CDP Input.dispatchKeyEvent modifiers bitmask: Alt=1, Ctrl=2, Meta=4, Shift=8
+VK_TO_MODIFIER_BIT: dict[int, int] = {
+    16: 8,
+    160: 8,
+    161: 8,
+    17: 2,
+    162: 2,
+    163: 2,
+    18: 1,
+    164: 1,
+    165: 1,
 }
 
 CONTACT_TO_BUTTON: dict[int, tuple[str, int]] = {
@@ -52,6 +74,7 @@ class CdpCloudController(CustomController):
         self._css_w: float = 1920.0
         self._css_h: float = 1080.0
         self._active_buttons: int = 0
+        self._active_modifiers: int = 0
         self._target_url: str = ""
         self._target_title: str = ""
 
@@ -250,12 +273,17 @@ class CdpCloudController(CustomController):
         return ch, f"Key{ch.upper()}" if ch else "", vk
 
     def key_down(self, keycode: int) -> bool:
-        key_str, code_str, native_vk = self._resolve_key(keycode)
+        vk = int(keycode)
+        key_str, code_str, native_vk = self._resolve_key(vk)
+        mod_bit = VK_TO_MODIFIER_BIT.get(vk, 0)
+        if mod_bit:
+            self._active_modifiers |= mod_bit
         self._notify_shell_expect()
         self._send_cdp(
             "Input.dispatchKeyEvent",
             {
                 "type": "rawKeyDown",
+                "modifiers": self._active_modifiers,
                 "windowsVirtualKeyCode": native_vk,
                 "nativeVirtualKeyCode": native_vk,
                 "key": key_str,
@@ -265,11 +293,16 @@ class CdpCloudController(CustomController):
         return True
 
     def key_up(self, keycode: int) -> bool:
-        key_str, code_str, native_vk = self._resolve_key(keycode)
+        vk = int(keycode)
+        key_str, code_str, native_vk = self._resolve_key(vk)
+        mod_bit = VK_TO_MODIFIER_BIT.get(vk, 0)
+        if mod_bit:
+            self._active_modifiers &= ~mod_bit
         self._send_cdp(
             "Input.dispatchKeyEvent",
             {
                 "type": "keyUp",
+                "modifiers": self._active_modifiers,
                 "windowsVirtualKeyCode": native_vk,
                 "nativeVirtualKeyCode": native_vk,
                 "key": key_str,

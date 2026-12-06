@@ -126,8 +126,10 @@ def download_embed_python() -> Path:
         print(f"[Build] 复用已缓存的嵌入式 Python: {zip_path.name}")
         return zip_path
 
+    # GitHub Actions 等海外环境优先直连 python.org 官方源
+    urls = list(reversed(PYTHON_EMBED_URLS)) if os.environ.get("GITHUB_ACTIONS") else list(PYTHON_EMBED_URLS)
     last_err: Exception | None = None
-    for url in PYTHON_EMBED_URLS:
+    for url in urls:
         print(f"[Build] 正在下载嵌入式 Python {PYTHON_EMBED_VERSION}: {url}")
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "DeltaForceMaa-Builder/1.0"})
@@ -370,7 +372,8 @@ def create_zip_archive(stage_dir: Path, zip_path: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="构建 DeltaForceMaa Windows 免依赖便携发布包（方案一：嵌入式 Python）")
     parser.add_argument("--version", default="1.0.0", help="发布版本号 (默认: 1.0.0)")
-    parser.add_argument("--index-url", default=PYPI_MIRROR, help="PyPI 镜像源")
+    default_index = "https://pypi.org/simple" if os.environ.get("GITHUB_ACTIONS") else PYPI_MIRROR
+    parser.add_argument("--index-url", default=default_index, help="PyPI 镜像源")
     parser.add_argument("--no-zip", action="store_true", help="仅生成便携文件夹，不压缩 .zip")
     args = parser.parse_args()
 

@@ -4,11 +4,16 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QCloseEvent, QColor
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from qfluentwidgets import (
+    BodyLabel,
+    CheckBox,
     FluentIcon,
     InfoBar,
     InfoBarPosition,
     MSFluentWindow,
+    MessageBoxBase,
     NavigationItemPosition,
+    RadioButton,
+    SubtitleLabel,
     Theme,
     setTheme,
     setThemeColor,
@@ -21,6 +26,45 @@ from gui.pages.queue import QueuePage
 from gui.pages.settings import SettingsPage
 from gui.state import AppState
 from gui.theme import ACCENT_COLOR, build_app_icon
+
+
+class CloseConfirmDialog(MessageBoxBase):
+    """首次点击右上角关闭按钮时的 Fluent 模态确认弹窗。"""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.title_lbl = SubtitleLabel("关闭窗口", self)
+        self.desc_lbl = BodyLabel(
+            "请选择点击关闭按钮时的行为（后续可随时在「系统设置 → 外观与系统托盘」中调整）：",
+            self,
+        )
+        self.desc_lbl.setWordWrap(True)
+
+        self.rb_tray = RadioButton("驻留后台托盘（推荐，挂机不中断）", self)
+        self.rb_exit = RadioButton("直接关闭并退出应用", self)
+        self.rb_tray.setChecked(True)
+
+        self.chk_remember = CheckBox("记住我的选择，下次不再询问", self)
+        self.chk_remember.setChecked(True)
+
+        self.viewLayout.setSpacing(12)
+        self.viewLayout.addWidget(self.title_lbl)
+        self.viewLayout.addWidget(self.desc_lbl)
+        self.viewLayout.addSpacing(4)
+        self.viewLayout.addWidget(self.rb_tray)
+        self.viewLayout.addWidget(self.rb_exit)
+        self.viewLayout.addSpacing(4)
+        self.viewLayout.addWidget(self.chk_remember)
+
+        self.yesButton.setText("确定")
+        self.cancelButton.setText("取消")
+        self.widget.setMinimumWidth(430)
+
+    def selected_action(self) -> str:
+        return "tray" if self.rb_tray.isChecked() else "exit"
+
+    def should_remember(self) -> bool:
+        return self.chk_remember.isChecked()
 
 
 class MainWindow(MSFluentWindow):
@@ -41,8 +85,8 @@ class MainWindow(MSFluentWindow):
         self.setWindowTitle("DeltaForceMaa · 特勤处自动化控制台")
         self.app_icon = build_app_icon(64)
         self.setWindowIcon(self.app_icon)
-        self.resize(1160, 780)
-        self.setMinimumSize(980, 680)
+        self.resize(1220, 820)
+        self.setMinimumSize(1020, 700)
 
         # Sub-pages
         self.dashboard_page = DashboardPage(self.state, self)
@@ -134,8 +178,11 @@ class MainWindow(MSFluentWindow):
         if screen is None:
             return
         geo = screen.availableGeometry()
-        x = geo.x() + (geo.width() - self.width()) // 2
-        y = geo.y() + (geo.height() - self.height()) // 2
+        w = min(self.width(), max(980, geo.width() - 40))
+        h = min(self.height(), max(680, geo.height() - 40))
+        self.resize(w, h)
+        x = geo.x() + (geo.width() - w) // 2
+        y = geo.y() + (geo.height() - h) // 2
         self.move(max(geo.x(), x), max(geo.y(), y))
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -149,6 +196,17 @@ class MainWindow(MSFluentWindow):
         self.showNormal()
         self.activateWindow()
         self.raise_()
+        self.state.set_window_visible(True)
+
+    def _minimize_to_tray(self) -> None:
+        self.state.set_window_visible(False)
+        self.hide()
+        self.tray_icon.showMessage(
+            "MaaDeltaForce 已最小化到托盘",
+            "后台任务将继续运行，点击托盘图标可随时恢复窗口。",
+            self.app_icon,
+            2500,
+        )
 
     def _quit_app(self) -> None:
         self._force_quit = True
@@ -158,16 +216,32 @@ class MainWindow(MSFluentWindow):
         QApplication.quit()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if not self._force_quit and bool(self.state.gui_settings.get("minimize_to_tray", True)):
-            event.ignore()
-            self.hide()
-            self.tray_icon.showMessage(
-                "DeltaForceMaa 已最小化到托盘",
-                "后台任务将继续运行，点击托盘图标可随时恢复窗口。",
-                self.app_icon,
-                2500,
-            )
+        if self._force_quit:
+            if self.state.is_running:
+                self.state.stop_maa_task()
+            self.tray_icon.hide()
+            super().closeEvent(event)
             return
+
+        action = str(self.state.gui_settings.get("close_action", "ask"))
+        if action == "ask":
+            event.ignore()
+            dlg = CloseConfirmDialog(self)
+            if dlg.exec():
+                chosen = dlg.selected_action()
+                if dlg.should_remember():
+                    self.state.save_gui_settings({"close_action": chosen})
+                if chosen == "tray":
+                    self._minimize_to_tray()
+                else:
+                    self._quit_app()
+            return
+
+        if action == "tray":
+            event.ignore()
+            self._minimize_to_tray()
+            return
+
         if self.state.is_running:
             self.state.stop_maa_task()
         self.tray_icon.hide()

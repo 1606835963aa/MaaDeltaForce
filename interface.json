@@ -2,8 +2,8 @@
     "interface_version": 2,
     "name": "DeltaForceMaa",
     "label": "三角洲行动特勤处助手 (MaaFramework)",
-    "version": "v1.0.0",
-    "github": "https://github.com/quensol/DeltaForceSS",
+    "version": "v1.0.1",
+    "github": "https://github.com/quensol/MaaDeltaForce",
     "description": "基于 MaaFramework + Edge WebView2 套壳浏览器的《三角洲行动》特勤处后台自动制造工具。",
     "agent": {
         "child_exec": ".venv/Scripts/python.exe",
@@ -74,6 +74,15 @@
             "label": "云游戏自动进入",
             "description": "在 START 云游戏网页中自动点击启动/等待排队并进入游戏。",
             "entry": "CloudStartEntry",
+            "controller": [
+                "CloudWeb"
+            ]
+        },
+        {
+            "name": "ExitCloudGame",
+            "label": "退出云游戏",
+            "description": "在 START 云游戏中按 Shift+Tab 唤出侧边栏，点击退出游戏并确认返回云游戏主页（避免浪费时长）。",
+            "entry": "ExitCloudGameEntry",
             "controller": [
                 "CloudWeb"
             ]
