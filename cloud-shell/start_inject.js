@@ -1,0 +1,159 @@
+// 通用云游戏外壳页面适配脚本（适用于 start.qq.com 等网页云游戏）
+// 兼容 maaend-cloud.exe 外壳调用：
+//   __maaShellExpect(x, y, dx, dy) 派发自动化输入前登记坐标与位移
+//   __maaShellSetForeground(bool)  同步外壳窗口前后台状态
+(() => {
+    // 防止最小化时页面变为 hidden 导致云游戏心跳中断
+    for (const [name, value] of [["hidden", false], ["visibilityState", "visible"]]) {
+        try {
+            Object.defineProperty(Document.prototype, name, {
+                configurable: true,
+                get: () => value,
+            });
+        } catch (_) {}
+    }
+
+    const kExpectTtlMs = 1000;
+    const expected = [];
+    let foreground = true;
+    let lastAutomatedAt = -Infinity;
+    let lastPhysicalPressAt = -Infinity;
+
+    window.__maaShellExpect = (x, y, dx = 0, dy = 0) => {
+        lastAutomatedAt = performance.now();
+        if (x === undefined) return;
+        expected.push({ x, y, dx, dy, time: lastAutomatedAt });
+        if (expected.length > 64) expected.shift();
+    };
+
+    window.__maaShellSetForeground = (value) => {
+        foreground = !!value;
+    };
+
+    function findExpected(event) {
+        while (expected.length && event.timeStamp - expected[0].time > kExpectTtlMs) {
+            expected.shift();
+        }
+        return expected.findLast((item) => item.x === event.clientX && item.y === event.clientY);
+    }
+
+    const kHoverTypes = [
+        "mousemove", "mouseover", "mouseout", "mouseenter", "mouseleave", "wheel", "mousewheel",
+        "pointermove", "pointerrawupdate", "pointerover", "pointerout", "pointerenter", "pointerleave",
+    ];
+    const kMoveTypes = new Set(["mousemove", "pointermove", "pointerrawupdate"]);
+
+    for (const type of [...kHoverTypes, "mousedown"]) {
+        window.addEventListener(
+            type,
+            (event) => {
+                if (!event.isTrusted) return;
+                const entry = findExpected(event);
+                if (type === "mousedown") {
+                    if (!entry) lastPhysicalPressAt = performance.now();
+                    return;
+                }
+
+                // 窗口在后台时屏蔽未登记的物理滑过/滚轮事件，避免干扰自动化
+                if (!entry) {
+                    if (!foreground) {
+                        event.stopImmediatePropagation();
+                        if (event.cancelable) event.preventDefault();
+                    }
+                    return;
+                }
+
+                if (kMoveTypes.has(type) && (entry.dx || entry.dy)) {
+                    entry.dispatchTimeStamp ??= event.timeStamp;
+                    if (entry.dispatchTimeStamp === event.timeStamp) {
+                        Object.defineProperties(event, {
+                            movementX: { value: entry.dx },
+                            movementY: { value: entry.dy },
+                        });
+                        return;
+                    }
+                }
+
+                if (kMoveTypes.has(type) && !event.buttons) {
+                    Object.defineProperties(event, {
+                        movementX: { value: 0 },
+                        movementY: { value: 0 },
+                    });
+                }
+            },
+            { capture: true, passive: false },
+        );
+    }
+
+    // 仅在用户主动物理点击后放行指针锁定，避免自动化点击触发锁鼠
+    const requestPointerLock = Element.prototype.requestPointerLock;
+    if (typeof requestPointerLock === "function") {
+        Element.prototype.requestPointerLock = function (...args) {
+            if (lastAutomatedAt >= lastPhysicalPressAt) {
+                return Promise.reject(
+                    new DOMException("Pointer lock is not available after automated input.", "NotAllowedError"),
+                );
+            }
+            return requestPointerLock.apply(this, args);
+        };
+    }
+
+    // maaend-cloud.exe 会拦截新窗口/新标签页，导致 start.qq.com 提示“打开页面被浏览器拦截”。
+    // 将 window.open 与 target="_blank" 链接统一重定向到当前窗口打开。
+    const navigateSameTab = (url) => {
+        if (!url || typeof url !== "string") return;
+        const trimmed = url.trim();
+        if (!trimmed || trimmed === "about:blank") return;
+        window.location.assign(trimmed);
+    };
+
+    window.open = function (url) {
+        if (url && String(url).trim() && String(url).trim() !== "about:blank") {
+            navigateSameTab(String(url));
+        }
+        const locationProxy = {
+            get href() {
+                return window.location.href;
+            },
+            set href(val) {
+                navigateSameTab(String(val));
+            },
+            assign(val) {
+                navigateSameTab(String(val));
+            },
+            replace(val) {
+                navigateSameTab(String(val));
+            },
+        };
+        return {
+            closed: false,
+            opener: window,
+            focus() {},
+            blur() {},
+            close() {},
+            get location() {
+                return locationProxy;
+            },
+            set location(val) {
+                navigateSameTab(String(val));
+            },
+        };
+    };
+
+    document.addEventListener(
+        "click",
+        (event) => {
+            const anchor = event.target && event.target.closest ? event.target.closest("a[href]") : null;
+            if (!anchor) return;
+            const target = (anchor.getAttribute("target") || "").toLowerCase();
+            if (target === "_blank" || target === "_new") {
+                const href = anchor.href;
+                if (href && !href.startsWith("javascript:")) {
+                    event.preventDefault();
+                    navigateSameTab(href);
+                }
+            }
+        },
+        true,
+    );
+})();

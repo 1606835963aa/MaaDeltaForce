@@ -1,0 +1,128 @@
+{
+    "ModeSelectTopPermanentTab": {
+        "recognition": "OCR",
+        "expected": "常驻",
+        "roi": [
+            80,
+            15,
+            90,
+            40
+        ],
+        "action": "DoNothing"
+    },
+    "ModeSelectTopCampaignTab": {
+        "recognition": "OCR",
+        "expected": "战役",
+        "roi": [
+            250,
+            15,
+            90,
+            40
+        ],
+        "action": "DoNothing"
+    },
+    "ModeSelectHeroHazardTitle": {
+        "recognition": "OCR",
+        "expected": "烽火地带",
+        "roi": [
+            30,
+            95,
+            340,
+            115
+        ],
+        "action": "DoNothing"
+    },
+    "ModeSelectHazardPlayBtn": {
+        "recognition": "OCR",
+        "expected": "前往游玩",
+        "roi": [
+            40,
+            610,
+            380,
+            75
+        ],
+        "action": "DoNothing"
+    },
+    "ModeSelectHazardCardText": {
+        "recognition": "OCR",
+        "expected": "烽火地带",
+        "roi": [
+            40,
+            520,
+            420,
+            165
+        ],
+        "action": "DoNothing"
+    },
+    "ModeSelectConfirmModalTitle": {
+        "recognition": "OCR",
+        "expected": "烽火地带",
+        "roi": [
+            310,
+            140,
+            180,
+            65
+        ],
+        "action": "DoNothing"
+    },
+    "ModeSelectConfirmEnterGameBtn": {
+        "recognition": "OCR",
+        "expected": "进入游戏",
+        "roi": [
+            520,
+            405,
+            240,
+            70
+        ],
+        "action": "DoNothing"
+    },
+    "ModeSelectConfirmEnterHazard": {
+        "recognition": "And",
+        "all_of": [
+            "ModeSelectConfirmModalTitle",
+            "ModeSelectConfirmEnterGameBtn"
+        ],
+        "box_index": 1,
+        "action": "Click",
+        "post_delay": 3000
+    },
+    "ModeSelectEnterHazard": {
+        "recognition": "And",
+        "all_of": [
+            "ModeSelectTopPermanentTab",
+            "ModeSelectTopCampaignTab",
+            "ModeSelectHeroHazardTitle",
+            "ModeSelectHazardPlayBtn"
+        ],
+        "box_index": 3,
+        "action": "Click",
+        "post_delay": 2500
+    },
+    "ModeSelectFocusHazardCard": {
+        "recognition": "And",
+        "all_of": [
+            "ModeSelectTopPermanentTab",
+            "ModeSelectTopCampaignTab",
+            "ModeSelectHazardCardText"
+        ],
+        "box_index": 2,
+        "action": "Click",
+        "target_offset": [
+            0,
+            -35,
+            0,
+            0
+        ],
+        "post_delay": 800
+    },
+    "ModeSelectSwitchToPermanentTab": {
+        "recognition": "And",
+        "all_of": [
+            "ModeSelectTopPermanentTab",
+            "ModeSelectTopCampaignTab"
+        ],
+        "box_index": 0,
+        "action": "Click",
+        "post_delay": 800
+    }
+}

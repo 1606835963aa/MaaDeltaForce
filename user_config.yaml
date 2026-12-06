@@ -1,0 +1,23 @@
+# DeltaForceMaa 静态制造队列与自动化参数配置
+# 说明：
+# - 仅支持 16:9 分辨率（自动缩放到 MaaFramework 720p 统一坐标）
+# - 队列格式为 [物品名称, 数量]，其中 -1 表示无限循环制造
+# - 当 GUI / 任务使用「联机最高时薪」模式时，以 moligod.com 实时行情为主；本队列用于静态队列模式或离线回退
+
+tech:
+  # 技术中心
+  - [3/7可调倍率狙击镜, -1]
+work:
+  # 工作台
+  - [9x39mm BP, -1]
+medical:
+  # 制药台
+  - [战地医疗箱, -1]
+armor:
+  # 防具台
+  - [精英防弹背心, -1]
+
+# 自动化与通知参数
+cloud_keepalive_interval: 180
+stash_full_retry_interval: 1800
+notify_webhook_url: ""

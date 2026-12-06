@@ -1,0 +1,107 @@
+{
+    "PopupEventContinueOCR": {
+        "recognition": "OCR",
+        "expected": "继续",
+        "roi": [
+            580,
+            665,
+            130,
+            45
+        ],
+        "action": "DoNothing"
+    },
+    "PopupEventSpaceKeycap": {
+        "recognition": "TemplateMatch",
+        "template": "common/space_keycap.png",
+        "method": 5,
+        "threshold": 0.64,
+        "roi": [
+            612,
+            677,
+            29,
+            24
+        ],
+        "action": "DoNothing"
+    },
+    "PopupEventPromoCTA": {
+        "recognition": "OCR",
+        "expected": "前往|立即|了解详情",
+        "roi": [
+            960,
+            560,
+            240,
+            80
+        ],
+        "action": "DoNothing"
+    },
+    "PopupDismissEventContinue": {
+        "recognition": "Or",
+        "any_of": [
+            "PopupEventContinueOCR",
+            "PopupEventSpaceKeycap",
+            "PopupEventPromoCTA"
+        ],
+        "action": "ClickKey",
+        "key": 32,
+        "post_delay": 1000
+    },
+    "ReadyRoomTabKeycap": {
+        "recognition": "TemplateMatch",
+        "template": "common/tab_keycap.png",
+        "method": 5,
+        "threshold": 0.72,
+        "roi": [
+            606,
+            646,
+            28,
+            22
+        ],
+        "action": "DoNothing"
+    },
+    "ReadyRoomEmoteHint": {
+        "recognition": "OCR",
+        "expected": "表情",
+        "roi": [
+            1215,
+            635,
+            60,
+            35
+        ],
+        "action": "DoNothing"
+    },
+    "ReadyRoomStartTextOCR": {
+        "recognition": "OCR",
+        "expected": "开始游戏",
+        "roi": [
+            605,
+            640,
+            95,
+            34
+        ],
+        "action": "DoNothing"
+    },
+    "ReadyRoomPressTab": {
+        "recognition": "Or",
+        "any_of": [
+            "ReadyRoomTabKeycap",
+            "ReadyRoomEmoteHint",
+            "ReadyRoomStartTextOCR"
+        ],
+        "action": "ClickKey",
+        "key": 9,
+        "post_delay": 1200
+    },
+    "PopupDismissEscMenu": {
+        "recognition": "OCR",
+        "expected": "退出游戏",
+        "roi": [
+            110,
+            645,
+            130,
+            45
+        ],
+        "action": "ClickKey",
+        "key": 27,
+        "post_delay": 900
+    }
+}

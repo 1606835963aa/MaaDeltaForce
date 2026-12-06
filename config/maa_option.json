@@ -1,0 +1,8 @@
+{
+    "logging": true,
+    "save_draw": false,
+    "recording": false,
+    "stdout_level": 2,
+    "save_on_error": true,
+    "draw_quality": 85
+}

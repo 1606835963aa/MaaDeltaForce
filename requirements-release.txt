@@ -1,0 +1,19 @@
+# DeltaForceMaa Windows 正式发布精简依赖清单
+# 说明：
+# - PySide6-Fluent-Widgets 在构建脚本中使用 --no-deps 安装，避免拉入 126MB 的 PySide6-WebEngine 与 PySide6-Pdf
+# - 仅保留运行时必需的核心依赖（不含旧版 Tesseract / dxcam / pyautogui / keyboard）
+
+maafw==5.16.1
+opencv-python>=4.10.0
+numpy>=2.0.0
+PyYAML>=6.0.2
+ruamel.yaml>=0.18.6
+rapidfuzz>=3.9.0
+websocket-client>=1.8.0
+Pillow>=10.4.0
+
+# Fluent GUI 精简组件（仅 Essentials，无 WebEngine/PDF/Addons）
+PySide6-Essentials>=6.7.0
+PySideSix-Frameless-Window>=0.7.0
+darkdetect>=0.8.0
+pywin32>=306
