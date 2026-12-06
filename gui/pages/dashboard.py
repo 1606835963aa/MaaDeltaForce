@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import html
+from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
@@ -18,21 +18,25 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
+    CheckBox,
     ComboBox,
+    CompactSpinBox,
     FluentIcon,
     IconWidget,
     IndeterminateProgressBar,
-    PlainTextEdit,
     PrimaryPushButton,
     PushButton,
     ScrollArea,
+    SpinBox,
     StrongBodyLabel,
     SubtitleLabel,
+    TextEdit,
     TitleLabel,
     TransparentToolButton,
 )
 
 from agent.craft_service import DEPARTMENTS, DEPARTMENT_LABELS
+from gui.log_formatter import LogEntry, render_log_html
 from gui.state import AppState, BenchState
 from gui.theme import DEPT_COLORS, DEPT_SUBTITLES, badge_stylesheet, format_seconds, surface_palette
 
@@ -43,21 +47,21 @@ class BenchCard(CardWidget):
     def __init__(self, dep: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.dep = dep
-        self.setMinimumHeight(118)
+        self.setFixedHeight(112)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         accent = DEPT_COLORS.get(dep, "#00C896")
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 13, 16, 13)
+        root.setContentsMargins(14, 11, 14, 11)
         root.setSpacing(6)
 
         # Header row: color bar + title + status badge
         top = QHBoxLayout()
-        top.setSpacing(10)
+        top.setSpacing(8)
 
         dot = QFrame(self)
-        dot.setFixedSize(4, 22)
+        dot.setFixedSize(4, 20)
         dot.setStyleSheet(f"background-color: {accent}; border-radius: 2px;")
         top.addWidget(dot)
 
@@ -77,15 +81,15 @@ class BenchCard(CardWidget):
 
         # Main metric row (countdown or status)
         self.timer_lbl = QLabel("--:--:--", self)
-        font = QFont("Consolas", 22, QFont.Weight.Bold)
+        font = QFont("Consolas", 19, QFont.Weight.Bold)
         font.setStyleHint(QFont.StyleHint.Monospace)
         self.timer_lbl.setFont(font)
         root.addWidget(self.timer_lbl)
 
         # Bottom recommendation row
         bot = QHBoxLayout()
-        bot.setSpacing(6)
-        self.rec_lbl = CaptionLabel("推荐方案: 尚未刷新行情", self)
+        bot.setSpacing(4)
+        self.rec_lbl = CaptionLabel("推荐: 未刷新", self)
         self.rec_lbl.setWordWrap(False)
         self.profit_lbl = CaptionLabel("", self)
         self.profit_lbl.setStyleSheet(f"color: {accent}; font-weight: 600;")
@@ -132,11 +136,14 @@ class BenchCard(CardWidget):
 
         if top_cand:
             name = str(top_cand.get("game_name", ""))
+            short_name = name if len(name) <= 10 else (name[:9] + "…")
             pph = round(float(top_cand.get("profit_per_hour", 0)))
-            self.rec_lbl.setText(f"Top1: {name}")
+            self.rec_lbl.setText(short_name)
+            self.rec_lbl.setToolTip(f"Top1 推荐: {name} (+{pph:,}/h)")
             self.profit_lbl.setText(f"+{pph:,}/h")
         else:
-            self.rec_lbl.setText("Top1: 请刷新联机行情")
+            self.rec_lbl.setText("未刷新行情")
+            self.rec_lbl.setToolTip("")
             self.profit_lbl.setText("")
 
 
@@ -157,22 +164,22 @@ class DashboardPage(ScrollArea):
         self.setWidget(container)
 
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(24, 18, 24, 24)
-        layout.setSpacing(14)
+        layout.setContentsMargins(20, 14, 20, 16)
+        layout.setSpacing(10)
 
         # 1. Hero Header Card
         self.hero_card = CardWidget(container)
         hero_layout = QVBoxLayout(self.hero_card)
-        hero_layout.setContentsMargins(20, 16, 20, 16)
-        hero_layout.setSpacing(10)
+        hero_layout.setContentsMargins(18, 12, 18, 12)
+        hero_layout.setSpacing(8)
 
         hero_top = QHBoxLayout()
-        hero_top.setSpacing(14)
+        hero_top.setSpacing(12)
 
         hero_titles = QVBoxLayout()
-        hero_titles.setSpacing(4)
-        self.hero_title = TitleLabel("特勤处自动化控制台", self.hero_card)
-        self.hero_sub = BodyLabel(
+        hero_titles.setSpacing(2)
+        self.hero_title = SubtitleLabel("特勤处自动化控制台", self.hero_card)
+        self.hero_sub = CaptionLabel(
             "MaaFramework + WebView2 后台云游戏自动化 · 实时联机最高时薪制造 · 满仓保护（方案 A）",
             self.hero_card,
         )
@@ -180,9 +187,9 @@ class DashboardPage(ScrollArea):
         hero_titles.addWidget(self.hero_sub)
         hero_top.addLayout(hero_titles, 1)
 
-        badges_col = QVBoxLayout()
+        badges_col = QHBoxLayout()
         badges_col.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        badges_col.setSpacing(6)
+        badges_col.setSpacing(8)
         self.run_badge = QLabel("● 待命", self.hero_card)
         self.run_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.env_badge = QLabel("PROD 生产后台", self.hero_card)
@@ -199,16 +206,16 @@ class DashboardPage(ScrollArea):
 
         # Primary action buttons
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(10)
+        btn_row.setSpacing(8)
 
         self.btn_loop = PrimaryPushButton(FluentIcon.PLAY, "启动无人值守循环", self.hero_card)
-        self.btn_loop.setMinimumHeight(38)
+        self.btn_loop.setFixedHeight(34)
         self.btn_once = PushButton(FluentIcon.SYNC, "单次收菜并制造", self.hero_card)
-        self.btn_once.setMinimumHeight(38)
+        self.btn_once.setFixedHeight(34)
         self.btn_dry = PushButton(FluentIcon.VIEW, "仅扫描状态", self.hero_card)
-        self.btn_dry.setMinimumHeight(38)
+        self.btn_dry.setFixedHeight(34)
         self.btn_stop = PushButton(FluentIcon.CLOSE, "停止任务", self.hero_card)
-        self.btn_stop.setMinimumHeight(38)
+        self.btn_stop.setFixedHeight(34)
         self.btn_stop.setEnabled(False)
 
         btn_row.addWidget(self.btn_loop)
@@ -238,8 +245,8 @@ class DashboardPage(ScrollArea):
         # 3. Quick Environment & CloudShell Toolbar Card
         toolbar_card = CardWidget(container)
         tb_layout = QHBoxLayout(toolbar_card)
-        tb_layout.setContentsMargins(18, 12, 18, 12)
-        tb_layout.setSpacing(12)
+        tb_layout.setContentsMargins(16, 8, 16, 8)
+        tb_layout.setSpacing(10)
 
         self.lbl_env = CaptionLabel("运行环境", toolbar_card)
         self.combo_env = ComboBox(toolbar_card)
@@ -262,53 +269,68 @@ class DashboardPage(ScrollArea):
 
         self.btn_shell = PushButton(FluentIcon.GLOBE, "启动云游戏外壳", toolbar_card)
         self.btn_enter = PushButton(FluentIcon.HOME, "自动进特勤处", toolbar_card)
+        self.btn_exit_cloud = PushButton(FluentIcon.POWER_BUTTON, "退出云游戏", toolbar_card)
         self.btn_snap = PushButton(FluentIcon.CAMERA, "刷新截图", toolbar_card)
         tb_layout.addWidget(self.btn_shell)
         tb_layout.addWidget(self.btn_enter)
+        tb_layout.addWidget(self.btn_exit_cloud)
         tb_layout.addWidget(self.btn_snap)
         layout.addWidget(toolbar_card)
 
-        # 4. 4-Bench Live Grid (2x2)
+        # 4. 4-Bench Live Row (1x4 sleek KPI strip)
         sec_hdr = QHBoxLayout()
-        sec_hdr.addWidget(SubtitleLabel("特勤处制造台状态", container))
+        sec_hdr.addWidget(StrongBodyLabel("特勤处制造台状态", container))
         sec_hdr.addStretch(1)
         self.snapshot_hint = CaptionLabel("行情快照: --", container)
         sec_hdr.addWidget(self.snapshot_hint)
         layout.addLayout(sec_hdr)
 
         grid = QGridLayout()
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(14)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
         self.bench_cards: dict[str, BenchCard] = {}
         for idx, dep in enumerate(DEPARTMENTS):
             card = BenchCard(dep, container)
             self.bench_cards[dep] = card
-            grid.addWidget(card, idx // 2, idx % 2)
+            grid.addWidget(card, 0, idx)
         layout.addLayout(grid)
 
         # 5. Bottom Split: Live Screenshot Preview + Mini Log Stream
         bottom_row = QHBoxLayout()
-        bottom_row.setSpacing(14)
+        bottom_row.setSpacing(12)
 
         # Left: Screenshot Preview Card
         preview_card = CardWidget(container)
         pv_layout = QVBoxLayout(preview_card)
-        pv_layout.setContentsMargins(16, 14, 16, 16)
-        pv_layout.setSpacing(10)
+        pv_layout.setContentsMargins(14, 10, 14, 12)
+        pv_layout.setSpacing(8)
 
         pv_hdr = QHBoxLayout()
+        pv_hdr.setSpacing(8)
         pv_hdr.addWidget(StrongBodyLabel("实时画面预览", preview_card))
-        pv_hdr.addStretch(1)
         self.preview_meta = CaptionLabel("暂无截图", preview_card)
+        pv_hdr.addWidget(self.preview_meta)
+        pv_hdr.addStretch(1)
+
+        self.chk_auto_preview = CheckBox("自动刷新", preview_card)
+        self.spin_preview_sec = CompactSpinBox(preview_card)
+        self.spin_preview_sec.setRange(2, 120)
+        self.spin_preview_sec.setFixedWidth(84)
+        self.spin_preview_sec.setToolTip("自动抓取实时预览画面的间隔（2 ~ 120 秒）")
+        self.lbl_preview_unit = CaptionLabel("秒", preview_card)
+
         self.btn_pv_refresh = TransparentToolButton(FluentIcon.SYNC, preview_card)
         self.btn_pv_refresh.setToolTip("立即抓取当前云游戏画面")
-        pv_hdr.addWidget(self.preview_meta)
+
+        pv_hdr.addWidget(self.chk_auto_preview)
+        pv_hdr.addWidget(self.spin_preview_sec)
+        pv_hdr.addWidget(self.lbl_preview_unit)
         pv_hdr.addWidget(self.btn_pv_refresh)
         pv_layout.addLayout(pv_hdr)
 
         self.preview_label = QLabel("点击「刷新截图」或运行任务后自动显示最新画面", preview_card)
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.setMinimumSize(420, 240)
+        self.preview_label.setMinimumSize(360, 210)
         self.preview_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         pv_layout.addWidget(self.preview_label, 1)
         bottom_row.addWidget(preview_card, 11)
@@ -316,32 +338,36 @@ class DashboardPage(ScrollArea):
         # Right: Compact Live Log Card
         log_card = CardWidget(container)
         lg_layout = QVBoxLayout(log_card)
-        lg_layout.setContentsMargins(16, 14, 16, 16)
-        lg_layout.setSpacing(10)
+        lg_layout.setContentsMargins(14, 10, 14, 12)
+        lg_layout.setSpacing(8)
 
         lg_hdr = QHBoxLayout()
         lg_hdr.addWidget(StrongBodyLabel("实时运行动态", log_card))
         lg_hdr.addStretch(1)
         self.btn_open_logs = PushButton("完整日志", log_card)
-        self.btn_open_logs.setFixedHeight(28)
+        self.btn_open_logs.setFixedHeight(26)
         lg_hdr.addWidget(self.btn_open_logs)
         lg_layout.addLayout(lg_hdr)
 
-        self.mini_log = PlainTextEdit(log_card)
+        self.mini_log = TextEdit(log_card)
         self.mini_log.setReadOnly(True)
-        self.mini_log.setMaximumBlockCount(120)
-        self.mini_log.setMinimumHeight(240)
+        self.mini_log.setMinimumHeight(210)
         mini_font = QFont()
         mini_font.setFamilies(["Consolas", "Microsoft YaHei UI", "Segoe UI Emoji"])
         mini_font.setPointSize(9)
         self.mini_log.setFont(mini_font)
+        self._mini_log_count = 0
         lg_layout.addWidget(self.mini_log, 1)
         bottom_row.addWidget(log_card, 9)
 
-        layout.addLayout(bottom_row)
-        layout.addStretch(1)
+        layout.addLayout(bottom_row, 1)
 
         self._last_pixmap_path: str = ""
+        self._preview_iv_timer = QTimer(self)
+        self._preview_iv_timer.setSingleShot(True)
+        self._preview_iv_timer.setInterval(300)
+        self._preview_iv_timer.timeout.connect(self._flush_preview_interval)
+
         self._connect_signals()
         self.refresh_theme()
         self._sync_controls_from_settings()
@@ -358,6 +384,7 @@ class DashboardPage(ScrollArea):
         self.btn_stop.clicked.connect(self.state.stop_maa_task)
         self.btn_shell.clicked.connect(lambda: self.state.launch_cloud_shell())
         self.btn_enter.clicked.connect(lambda: self.state.start_maa_task("EnterBlackSiteEntry", "自动进入特勤处"))
+        self.btn_exit_cloud.clicked.connect(lambda: self.state.start_maa_task("ExitCloudGameEntry", "退出云游戏"))
         self.btn_snap.clicked.connect(self.state.capture_now)
         self.btn_pv_refresh.clicked.connect(self.state.capture_now)
         self.btn_clear_alert.clicked.connect(self.state.clear_stash_alert)
@@ -365,13 +392,15 @@ class DashboardPage(ScrollArea):
 
         self.combo_env.currentIndexChanged.connect(self._on_env_changed)
         self.combo_mode.currentIndexChanged.connect(self._on_mode_changed)
+        self.chk_auto_preview.stateChanged.connect(self._on_auto_preview_toggled)
+        self.spin_preview_sec.valueChanged.connect(lambda _v: self._preview_iv_timer.start())
 
         self.state.task_state_changed.connect(self._on_task_state_changed)
         self.state.benches_updated.connect(self._refresh_benches)
         self.state.profit_plan_updated.connect(lambda _: self._refresh_benches())
         self.state.stash_alert_updated.connect(self._refresh_stash_alert)
         self.state.screenshot_updated.connect(self._update_preview)
-        self.state.log_received.connect(self._append_mini_log)
+        self.state.log_entry_received.connect(self._append_mini_log)
         self.state.settings_updated.connect(lambda _: self._sync_controls_from_settings())
 
     def refresh_theme(self) -> None:
@@ -385,8 +414,8 @@ class DashboardPage(ScrollArea):
             f"border-radius: 8px; color: {pal['muted']};"
         )
         self.mini_log.setStyleSheet(
-            f"QPlainTextEdit {{ background-color: {pal['log_bg']}; color: {pal['log_fg']}; "
-            f"border: 1px solid {pal['subtle_border']}; border-radius: 8px; padding: 8px; }}"
+            f"QTextEdit {{ background-color: {pal['log_bg']}; color: {pal['log_fg']}; "
+            f"border: 1px solid {pal['subtle_border']}; border-radius: 8px; padding: 8px; line-height: 1.45; }}"
         )
         self.alert_card.setStyleSheet(
             f"CardWidget {{ background-color: {pal['warn_bg']}; border: 1px solid {pal['warn_border']}; border-radius: 10px; }}"
@@ -406,6 +435,16 @@ class DashboardPage(ScrollArea):
         self.combo_mode.blockSignals(True)
         self.combo_mode.setCurrentIndex(0 if mode == "profit" else 1)
         self.combo_mode.blockSignals(False)
+
+        auto_pv = bool(self.state.gui_settings.get("preview_auto_refresh", False))
+        pv_sec = max(2, min(120, int(self.state.gui_settings.get("preview_refresh_interval", 5))))
+        self.chk_auto_preview.blockSignals(True)
+        self.chk_auto_preview.setChecked(auto_pv)
+        self.chk_auto_preview.blockSignals(False)
+        self.spin_preview_sec.blockSignals(True)
+        self.spin_preview_sec.setValue(pv_sec)
+        self.spin_preview_sec.setEnabled(auto_pv)
+        self.spin_preview_sec.blockSignals(False)
 
         if self.state.is_release_mode:
             ctrl = str(self.state.gui_settings.get("controller", "auto"))
@@ -431,6 +470,16 @@ class DashboardPage(ScrollArea):
     def _on_mode_changed(self, idx: int) -> None:
         self.state.save_gui_settings({"plan_mode": "profit" if idx == 0 else "queue"})
 
+    def _on_auto_preview_toggled(self, _state: int) -> None:
+        enabled = self.chk_auto_preview.isChecked()
+        self.spin_preview_sec.setEnabled(enabled)
+        self.state.save_gui_settings({"preview_auto_refresh": enabled})
+        if enabled:
+            self.state.capture_now(silent=True)
+
+    def _flush_preview_interval(self) -> None:
+        self.state.save_gui_settings({"preview_refresh_interval": int(self.spin_preview_sec.value())})
+
     def _on_start_loop(self) -> None:
         is_profit = self.state.gui_settings.get("plan_mode", "profit") == "profit"
         task = "BlackSiteProfitLoopEntry" if is_profit else "BlackSiteCraftLoopEntry"
@@ -454,6 +503,7 @@ class DashboardPage(ScrollArea):
         self.btn_once.setEnabled(not running)
         self.btn_dry.setEnabled(not running)
         self.btn_enter.setEnabled(not running)
+        self.btn_exit_cloud.setEnabled(not running)
         self.btn_stop.setEnabled(running)
 
         if running:
@@ -507,14 +557,26 @@ class DashboardPage(ScrollArea):
             Qt.TransformationMode.SmoothTransformation,
         )
         self.preview_label.setPixmap(scaled)
-        self.preview_meta.setText(f"{p.parent.name}/{p.name}")
+        mtime = datetime.fromtimestamp(p.stat().st_mtime).strftime("%H:%M:%S")
+        self.preview_meta.setText(f"更新于 {mtime}")
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._last_pixmap_path:
+            QTimer.singleShot(50, lambda: self._update_preview(self._last_pixmap_path))
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if self._last_pixmap_path:
             self._update_preview(self._last_pixmap_path)
 
-    def _append_mini_log(self, line: str) -> None:
-        self.mini_log.appendPlainText(line)
+    def _append_mini_log(self, entry: LogEntry) -> None:
+        if entry.user_text is None:
+            return
+        self._mini_log_count += 1
+        if self._mini_log_count > 160:
+            self.mini_log.clear()
+            self._mini_log_count = 1
+        self.mini_log.append(render_log_html(entry, use_raw=False))
         bar = self.mini_log.verticalScrollBar()
         bar.setValue(bar.maximum())

@@ -45,8 +45,8 @@ class ProfitPage(ScrollArea):
         self.setWidget(container)
 
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(28, 22, 28, 28)
-        layout.setSpacing(16)
+        layout.setContentsMargins(22, 16, 22, 18)
+        layout.setSpacing(12)
 
         # Title & Actions
         top = QHBoxLayout()
@@ -101,7 +101,7 @@ class ProfitPage(ScrollArea):
         self.table.setSelectionMode(TableWidget.SelectionMode.SingleSelection)
         self.table.setBorderVisible(True)
         self.table.setBorderRadius(8)
-        self.table.setMinimumHeight(340)
+        self.table.setMinimumHeight(260)
 
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -109,14 +109,14 @@ class ProfitPage(ScrollArea):
         for col in range(2, 7):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
 
-        tc_layout.addWidget(self.table)
-        layout.addWidget(table_card)
+        tc_layout.addWidget(self.table, 1)
+        layout.addWidget(table_card, 3)
 
         # Persisted Excludes Card
         exc_card = CardWidget(container)
         exc_layout = QVBoxLayout(exc_card)
-        exc_layout.setContentsMargins(18, 16, 18, 16)
-        exc_layout.setSpacing(10)
+        exc_layout.setContentsMargins(16, 12, 16, 14)
+        exc_layout.setSpacing(8)
 
         exc_top = QHBoxLayout()
         exc_top.addWidget(StrongBodyLabel("排除清单（自动跳过门槛/未解锁/手动排除物品）", exc_card))
@@ -140,15 +140,15 @@ class ProfitPage(ScrollArea):
         self.exc_table.setSelectionMode(TableWidget.SelectionMode.SingleSelection)
         self.exc_table.setBorderVisible(True)
         self.exc_table.setBorderRadius(8)
-        self.exc_table.setMinimumHeight(150)
+        self.exc_table.setMinimumHeight(115)
 
         ehdr = self.exc_table.horizontalHeader()
         ehdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         ehdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         ehdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         ehdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        exc_layout.addWidget(self.exc_table)
-        layout.addWidget(exc_card)
+        exc_layout.addWidget(self.exc_table, 1)
+        layout.addWidget(exc_card, 1)
 
         self._connect_signals()
         self.refresh_theme()

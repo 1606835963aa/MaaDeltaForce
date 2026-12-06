@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
@@ -32,10 +33,12 @@ from agent.profit_service import (
     load_persisted_excludes,
     sync_plan_to_user_config,
 )
+from gui.log_formatter import LogEntry, format_log_entry
 
 
 GUI_SETTINGS_PATH = PROJECT_ROOT / "config" / "gui_settings.json"
 STASH_ALERT_PATH = PROJECT_ROOT / "config" / "stash_alert.json"
+BENCH_STATE_PATH = PROJECT_ROOT / "config" / "bench_state.json"
 RELEASE_MODE_PATH = PROJECT_ROOT / "config" / "release_mode.json"
 
 
@@ -60,7 +63,9 @@ DEFAULT_GUI_SETTINGS: dict[str, Any] = {
     "save_draw": False,
     "theme": "dark",
     "accent_color": "#00C896",
-    "minimize_to_tray": True,
+    "close_action": "ask",  # ask | tray | exit
+    "preview_auto_refresh": False,
+    "preview_refresh_interval": 5,
 }
 
 
@@ -69,6 +74,7 @@ class BenchState:
     dep: str
     status: str = "unknown"  # unknown | crafting | idle | completed | stash_full
     remaining_sec: int = 0
+    finish_ts: float = 0.0
     item_name: str = ""
     note: str = ""
 
@@ -212,6 +218,7 @@ class AppState(QObject):
     """全局业务状态与进程编排中心。"""
 
     log_received = Signal(str)
+    log_entry_received = Signal(object)  # LogEntry
     task_state_changed = Signal(bool, str)  # running, task_label
     benches_updated = Signal()
     profit_plan_updated = Signal(dict)
@@ -236,13 +243,24 @@ class AppState(QObject):
         self._stdout_buf: bytes = b""
         self._last_capture_mtime: float = 0.0
         self._last_alert_mtime: float = 0.0
+        self._last_bench_mtime: float = 0.0
+        self._capture_in_flight: bool = False
+        self._window_visible: bool = True
         self._workers: list[QThread] = []
+
+        self._load_bench_state()
+        self.log_received.connect(self._on_raw_log_received)
 
         # 1 秒心跳：驱动制造倒计时递减 + 监听截图/满仓告警文件更新
         self._tick_timer = QTimer(self)
         self._tick_timer.setInterval(1000)
         self._tick_timer.timeout.connect(self._on_second_tick)
         self._tick_timer.start()
+
+        # 实时画面预览自动刷新定时器（可选，最小化到托盘时自动暂停）
+        self._preview_timer = QTimer(self)
+        self._preview_timer.timeout.connect(self._on_preview_timer_tick)
+        self._sync_preview_timer()
 
         self._poll_files(force=True)
 
@@ -277,6 +295,7 @@ class AppState(QObject):
             encoding="utf-8",
         )
         self.settings_updated.emit(dict(self.gui_settings))
+        self._sync_preview_timer()
         self._poll_files(force=True)
 
     def get_user_config(self) -> dict[str, Any]:
@@ -415,7 +434,30 @@ class AppState(QObject):
         except Exception as exc:
             self.toast_requested.emit("error", "启动外壳失败", str(exc))
 
-    def capture_now(self) -> None:
+    def set_window_visible(self, visible: bool) -> None:
+        self._window_visible = bool(visible)
+        self._sync_preview_timer()
+
+    def _sync_preview_timer(self) -> None:
+        enabled = bool(self.gui_settings.get("preview_auto_refresh", False))
+        interval_sec = max(2, min(120, int(self.gui_settings.get("preview_refresh_interval", 5))))
+        self._preview_timer.setInterval(interval_sec * 1000)
+        if enabled and self._window_visible:
+            if not self._preview_timer.isActive():
+                self._preview_timer.start()
+        else:
+            if self._preview_timer.isActive():
+                self._preview_timer.stop()
+
+    def _on_preview_timer_tick(self) -> None:
+        if not self._window_visible or self._capture_in_flight:
+            return
+        self.capture_now(silent=True)
+
+    def capture_now(self, *, silent: bool = False) -> None:
+        if self._capture_in_flight:
+            return
+        self._capture_in_flight = True
         env = str(self.gui_settings.get("env", "prod"))
         ctrl = str(self.gui_settings.get("controller", "auto"))
         port = int(self.gui_settings.get("cdp_port", 9229))
@@ -423,12 +465,16 @@ class AppState(QObject):
         self._track_worker(worker)
 
         def on_ok(path: str) -> None:
+            self._capture_in_flight = False
             self.screenshot_updated.emit(path)
-            self.log_received.emit(f"[GUI] 已刷新实时截图: {path}")
+            if not silent:
+                self.log_received.emit(f"[GUI] 已刷新实时截图: {path}")
 
         def on_err(err: str) -> None:
-            self.toast_requested.emit("warning", "截图失败", err)
-            self.log_received.emit(f"[GUI] ⚠️ 截图失败: {err}")
+            self._capture_in_flight = False
+            if not silent:
+                self.toast_requested.emit("warning", "截图失败", err)
+                self.log_received.emit(f"[GUI] ⚠️ 截图失败: {err}")
 
         worker.captured.connect(on_ok)
         worker.failed.connect(on_err)
@@ -574,6 +620,63 @@ class AppState(QObject):
     _RE_TIME = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})")
     _RE_CRAFT_START = re.compile(r"开始制造\s+(.+)$")
 
+    def _load_bench_state(self) -> None:
+        if not BENCH_STATE_PATH.is_file():
+            return
+        try:
+            data = json.loads(BENCH_STATE_PATH.read_text(encoding="utf-8"))
+            self._last_bench_mtime = BENCH_STATE_PATH.stat().st_mtime
+        except Exception:
+            return
+        raw_benches = data.get("benches") if isinstance(data, dict) else None
+        if not isinstance(raw_benches, dict):
+            return
+        now = time.time()
+        for dep in DEPARTMENTS:
+            item = raw_benches.get(dep)
+            if not isinstance(item, dict):
+                continue
+            b = self.benches[dep]
+            status = str(item.get("status") or "unknown")
+            finish_ts = float(item.get("finish_ts") or 0.0)
+            note = str(item.get("note") or "")
+            if status == "crafting" and finish_ts > 0:
+                rem = int(round(finish_ts - now))
+                if rem > 0:
+                    b.status = "crafting"
+                    b.finish_ts = finish_ts
+                    b.remaining_sec = rem
+                    b.note = note or "制造中"
+                else:
+                    b.status = "completed"
+                    b.finish_ts = 0.0
+                    b.remaining_sec = 0
+                    b.note = "预计已完工，待领取"
+            else:
+                b.status = status
+                b.finish_ts = 0.0
+                b.remaining_sec = 0
+                b.note = note
+
+    def _save_bench_state(self) -> None:
+        try:
+            payload = {
+                "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "benches": {
+                    dep: {
+                        "status": b.status,
+                        "finish_ts": round(b.finish_ts, 3) if b.status == "crafting" else 0.0,
+                        "note": b.note,
+                    }
+                    for dep, b in self.benches.items()
+                },
+            }
+            BENCH_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            BENCH_STATE_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._last_bench_mtime = BENCH_STATE_PATH.stat().st_mtime
+        except Exception:
+            pass
+
     def _parse_log_line(self, line: str) -> None:
         m = self._RE_BENCH_LINE.search(line)
         if m:
@@ -583,22 +686,28 @@ class AppState(QObject):
             if "仓库满" in rest:
                 b.status = "stash_full"
                 b.remaining_sec = 0
+                b.finish_ts = 0.0
                 b.note = "仓库空间不足，等待人工清仓"
             elif "空闲中" in rest:
                 b.status = "idle"
                 b.remaining_sec = 0
+                b.finish_ts = 0.0
                 b.note = "当前空闲"
             elif "已完成" in rest:
                 b.status = "completed"
                 b.remaining_sec = 0
+                b.finish_ts = 0.0
                 b.note = "已完成，待领取"
             else:
                 tm = self._RE_TIME.search(rest)
                 if tm:
                     h, mm, ss = int(tm.group(1)), int(tm.group(2)), int(tm.group(3))
+                    secs = h * 3600 + mm * 60 + ss
                     b.status = "crafting"
-                    b.remaining_sec = h * 3600 + mm * 60 + ss
+                    b.remaining_sec = secs
+                    b.finish_ts = time.time() + secs
                     b.note = "制造中"
+            self._save_bench_state()
             self.benches_updated.emit()
             return
 
@@ -606,21 +715,33 @@ class AppState(QObject):
             for dep in DEPARTMENTS:
                 if f"({dep})" in line:
                     self.benches[dep].status = "stash_full"
+                    self.benches[dep].remaining_sec = 0
+                    self.benches[dep].finish_ts = 0.0
                     self.benches[dep].note = "仓库空间不足"
+                    self._save_bench_state()
                     self.benches_updated.emit()
                     break
 
     # ---------- 定时器与文件监听 ----------
 
     def _on_second_tick(self) -> None:
+        now = time.time()
         changed = False
+        completed_now = False
         for b in self.benches.values():
-            if b.status == "crafting" and b.remaining_sec > 0:
-                b.remaining_sec -= 1
-                if b.remaining_sec == 0:
+            if b.status == "crafting" and b.finish_ts > 0:
+                rem = max(0, int(round(b.finish_ts - now)))
+                if rem != b.remaining_sec:
+                    b.remaining_sec = rem
+                    changed = True
+                if rem == 0:
                     b.status = "completed"
+                    b.finish_ts = 0.0
                     b.note = "预计已完工，待领取"
-                changed = True
+                    changed = True
+                    completed_now = True
+        if completed_now:
+            self._save_bench_state()
         if changed:
             self.benches_updated.emit()
         self._poll_files(force=False)
@@ -646,7 +767,14 @@ class AppState(QObject):
                 self._last_capture_mtime = mtime
                 self.screenshot_updated.emit(str(cap))
 
-        # 2. 满仓告警文件
+        # 2. 外部更新的制造台倒计时持久化文件
+        if BENCH_STATE_PATH.is_file():
+            mtime = BENCH_STATE_PATH.stat().st_mtime
+            if not force and mtime != self._last_bench_mtime:
+                self._load_bench_state()
+                self.benches_updated.emit()
+
+        # 3. 满仓告警文件
         if STASH_ALERT_PATH.is_file():
             mtime = STASH_ALERT_PATH.stat().st_mtime
             if force or mtime != self._last_alert_mtime:
@@ -663,6 +791,9 @@ class AppState(QObject):
             self._last_alert_mtime = 0.0
             self.stash_alert = {}
             self.stash_alert_updated.emit({})
+
+    def _on_raw_log_received(self, raw_line: str) -> None:
+        self.log_entry_received.emit(format_log_entry(raw_line))
 
     def _track_worker(self, worker: QThread) -> None:
         self._workers.append(worker)
