@@ -79,6 +79,15 @@
             ]
         },
         {
+            "name": "ExitCloudGame",
+            "label": "退出云游戏",
+            "description": "在 START 云游戏中按 Shift+Tab 唤出侧边栏，点击退出游戏并确认返回云游戏主页（避免浪费时长）。",
+            "entry": "ExitCloudGameEntry",
+            "controller": [
+                "CloudWeb"
+            ]
+        },
+        {
             "name": "EnterBlackSite",
             "label": "进入特勤处制造页",
             "description": "从游戏大厅自动切换到「特勤处 → 升级制造」界面。",

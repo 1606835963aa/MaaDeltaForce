@@ -151,5 +151,156 @@
         "focus": {
             "Node.Recognition.Succeeded": "START 云游戏尚未登录，请先在套壳窗口中手动扫码登录后重试。"
         }
+    },
+    "ExitCloudGameEntry": {
+        "recognition": "DirectHit",
+        "action": "DoNothing",
+        "timeout": 60000,
+        "rate_limit": 800,
+        "next": [
+            "CloudExitAlreadyExited",
+            "[JumpBack]CloudExitConfirmModal",
+            "[JumpBack]CloudExitSidebarClickExit",
+            "[JumpBack]CloudExitSidebarScrollDown",
+            "[JumpBack]CloudExitOpenSidebar"
+        ]
+    },
+    "CloudExitStartLogo": {
+        "recognition": "OCR",
+        "expected": "START",
+        "roi": [
+            15,
+            10,
+            170,
+            60
+        ],
+        "action": "DoNothing"
+    },
+    "CloudExitPrePlayLaunchBtn": {
+        "recognition": "OCR",
+        "expected": "启动游戏|立即启动|秒玩",
+        "roi": [
+            960,
+            620,
+            290,
+            90
+        ],
+        "action": "DoNothing"
+    },
+    "CloudExitAlreadyExited": {
+        "recognition": "And",
+        "all_of": [
+            "CloudExitStartLogo",
+            "CloudExitPrePlayLaunchBtn"
+        ],
+        "action": "DoNothing"
+    },
+    "CloudExitConfirmPrompt": {
+        "recognition": "OCR",
+        "expected": "确认退出",
+        "roi": [
+            430,
+            315,
+            420,
+            65
+        ],
+        "action": "DoNothing"
+    },
+    "CloudExitConfirmBtn": {
+        "recognition": "OCR",
+        "expected": "退出游戏",
+        "roi": [
+            450,
+            375,
+            200,
+            65
+        ],
+        "action": "DoNothing"
+    },
+    "CloudExitConfirmModal": {
+        "recognition": "And",
+        "all_of": [
+            "CloudExitConfirmPrompt",
+            "CloudExitConfirmBtn"
+        ],
+        "box_index": 1,
+        "action": "Click",
+        "post_delay": 2500
+    },
+    "CloudExitSidebarAnchor": {
+        "recognition": "OCR",
+        "expected": "画面设置|通用设置|客户端下载|帮助反馈|分享好友|收藏网页",
+        "roi": [
+            20,
+            0,
+            260,
+            630
+        ],
+        "action": "DoNothing"
+    },
+    "CloudExitSidebarExitBtn": {
+        "recognition": "OCR",
+        "expected": "退出游戏",
+        "roi": [
+            20,
+            480,
+            240,
+            235
+        ],
+        "action": "DoNothing"
+    },
+    "CloudExitSidebarClickExit": {
+        "recognition": "And",
+        "all_of": [
+            "CloudExitSidebarAnchor",
+            "CloudExitSidebarExitBtn"
+        ],
+        "box_index": 1,
+        "action": "Click",
+        "post_delay": 1000
+    },
+    "CloudExitSidebarScrollDown": {
+        "recognition": "OCR",
+        "expected": "画面设置|通用设置|客户端下载|启用全屏",
+        "roi": [
+            20,
+            340,
+            260,
+            370
+        ],
+        "action": "Scroll",
+        "target": [
+            180,
+            550
+        ],
+        "dx": 0,
+        "dy": -120,
+        "repeat": 6,
+        "repeat_delay": 80,
+        "post_delay": 600
+    },
+    "CloudExitOpenSidebar": {
+        "recognition": "DirectHit",
+        "action": "KeyDown",
+        "key": 16,
+        "post_delay": 80,
+        "next": [
+            "CloudExitPressTabWithShift"
+        ]
+    },
+    "CloudExitPressTabWithShift": {
+        "recognition": "DirectHit",
+        "action": "ClickKey",
+        "key": 9,
+        "post_delay": 80,
+        "next": [
+            "CloudExitReleaseShift"
+        ]
+    },
+    "CloudExitReleaseShift": {
+        "recognition": "DirectHit",
+        "action": "KeyUp",
+        "key": 16,
+        "post_delay": 1000
     }
 }

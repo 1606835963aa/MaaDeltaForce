@@ -95,8 +95,8 @@ def main() -> int:
     parser.add_argument("--env", choices=["prod", "dev"], default="prod", help="运行环境：prod=生产(无调试端口), dev=开发(开启 CDP 9229 + 独立缓存)")
     parser.add_argument("--url", default="", help="目标网址（留空则使用当前环境默认值）")
     parser.add_argument("--title", default="", help="窗口标题（留空则按环境自动区分）")
-    parser.add_argument("--width", type=int, default=1920, help="客户区宽度 (默认: 1920)")
-    parser.add_argument("--height", type=int, default=1080, help="客户区高度 (默认: 1080)")
+    parser.add_argument("--width", type=int, default=1280, help="客户区宽度 (默认: 1280)")
+    parser.add_argument("--height", type=int, default=720, help="客户区高度 (默认: 720)")
     parser.add_argument("--user-data-dir", default="", help="自定义 WebView2 用户数据目录")
     parser.add_argument("--fresh-profile", action="store_true", help="dev 环境下不从 prod 复制登录态，使用全新空白缓存")
     parser.add_argument(

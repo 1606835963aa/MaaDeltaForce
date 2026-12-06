@@ -648,6 +648,46 @@ class BlackSiteCraftOrchestrator(CustomAction):
         self._notify_stash_full(dep, reason, webhook_url=webhook_url)
         return False, reason
 
+    def _save_bench_state(
+        self,
+        status: dict[str, tuple[int, str]],
+        stash_full_deps: set[str] | None = None,
+    ) -> None:
+        """将当前 4 个制造台状态与预计完工时间戳落盘到 config/bench_state.json，供 GUI 重启后继续倒计时。"""
+        blocked = stash_full_deps or set()
+        now = time.time()
+        benches: dict[str, dict[str, Any]] = {}
+        for dep in DEPARTMENTS:
+            state, _ = status.get(dep, (-2, ""))
+            if dep in blocked:
+                benches[dep] = {"status": "stash_full", "finish_ts": 0.0, "note": "仓库空间不足，等待人工清仓"}
+            elif state == -2:
+                benches[dep] = {"status": "idle", "finish_ts": 0.0, "note": "当前空闲"}
+            elif state == -1:
+                benches[dep] = {"status": "completed", "finish_ts": 0.0, "note": "已完成，待领取"}
+            else:
+                benches[dep] = {
+                    "status": "crafting",
+                    "finish_ts": round(now + int(state), 3),
+                    "note": "制造中",
+                }
+        try:
+            path = PROJECT_ROOT / "config" / "bench_state.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(
+                    {
+                        "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                        "benches": benches,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
     def _run_one_cycle(self, context: Context, params: dict[str, Any], cycle_idx: int) -> tuple[list[int], set[str]]:
         dry_run = bool(params.get("dry_run", False))
         use_profit_plan = bool(params.get("use_profit_plan", False))
@@ -681,6 +721,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 raise RuntimeError("无法进入特勤处制造主页面，请检查游戏画面")
 
         status = self._scan_all_departments(context, img)
+        self._save_bench_state(status)
         mode_tag = "联机每小时最高利润" if (use_profit_plan and not consume_config) else "user_config队列"
         print(f"[MaaCraft] 当前特勤处状态（规划模式: {mode_tag}）：")
         for dep in DEPARTMENTS:
@@ -747,6 +788,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
         final_img = self._ensure_back_on_craft_page(context)
         final_status = self._scan_all_departments(context, final_img)
+        self._save_bench_state(final_status, stash_full_deps=stash_full_deps)
         remain_times: list[int] = []
         print("[MaaCraft] 本轮结束状态：")
         for dep in DEPARTMENTS:
@@ -792,6 +834,43 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 except Exception as exc:
                     print(f"[MaaCraft] 保活悬停失败（忽略）: {exc}")
 
+    def _is_cloud_exited(self, context: Context, image: np.ndarray) -> bool:
+        reco = context.run_recognition("CloudExitAlreadyExited", image)
+        return bool(reco and reco.hit)
+
+    def _exit_cloud_game_for_wait(self, context: Context) -> bool:
+        """在长时间等待前安全退出 START 云游戏（Shift+Tab → 退出游戏 → 确认），返回是否成功退回主页。"""
+        try:
+            img = self._grab_image(context)
+            if self._is_cloud_exited(context, img):
+                return True
+            context.run_task("ExitCloudGameEntry")
+            after_img = self._grab_image(context)
+            return self._is_cloud_exited(context, after_img)
+        except Exception as exc:
+            print(f"[MaaCraft] ⚠️ 尝试退出云游戏时出现异常（将回退为在线保活等待）: {exc}")
+            return False
+
+    def _sleep_while_exited(self, context: Context, total_sec: int, lead_sec: int) -> None:
+        wake_at = datetime.now() + timedelta(seconds=total_sec)
+        print(
+            f"[MaaCraft] 已退出云游戏省时长，休眠 "
+            f"{total_sec // 3600}:{(total_sec % 3600) // 60:02d}:{total_sec % 60:02d} "
+            f"（预计 {wake_at.strftime('%H:%M:%S')} 提前 {lead_sec}s 自动重启云游戏并收菜）"
+        )
+        for _ in range(total_sec):
+            if context.tasker.stopping:
+                return
+            time.sleep(1)
+
+    @staticmethod
+    def _resolve_bool_setting(params: dict[str, Any], user_cfg: dict[str, Any], key: str, default: bool) -> bool:
+        if key in params and params[key] is not None:
+            return bool(params[key])
+        if key in user_cfg and user_cfg[key] is not None:
+            return bool(user_cfg[key])
+        return default
+
     # ---------- MaaFramework CustomAction 入口 ----------
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
@@ -805,12 +884,6 @@ class BlackSiteCraftOrchestrator(CustomAction):
         dry_run = bool(params.get("dry_run", False))
         loop = bool(params.get("loop", False))
         keepalive_interval = int(params.get("keepalive_interval", 180))
-        user_cfg = load_user_config()
-        stash_full_retry = int(
-            params.get("stash_full_retry_interval")
-            or user_cfg.get("stash_full_retry_interval")
-            or 1800
-        )
 
         cycle_idx = 0
         while not context.tasker.stopping:
@@ -819,6 +892,25 @@ class BlackSiteCraftOrchestrator(CustomAction):
             if not loop or dry_run:
                 return CustomAction.RunResult(success=True)
 
+            # 每轮实时重读 user_config，支持运行中在 GUI 设置页动态切换
+            user_cfg = load_user_config()
+            stash_full_retry = int(
+                params.get("stash_full_retry_interval")
+                or user_cfg.get("stash_full_retry_interval")
+                or 1800
+            )
+            auto_exit_cloud = self._resolve_bool_setting(params, user_cfg, "auto_exit_cloud_on_wait", True)
+            exit_min_wait = int(
+                params.get("cloud_exit_min_wait")
+                or user_cfg.get("cloud_exit_min_wait")
+                or 600
+            )
+            wake_lead = int(
+                params.get("cloud_wake_lead_seconds")
+                or user_cfg.get("cloud_wake_lead_seconds")
+                or 150
+            )
+
             if remain_times:
                 wait_sec = min(remain_times) + 30
             elif stash_full_deps:
@@ -826,6 +918,17 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 wait_sec = stash_full_retry
             else:
                 wait_sec = 60
+
+            if auto_exit_cloud and wait_sec >= exit_min_wait and not context.tasker.stopping:
+                print(
+                    f"[MaaCraft] 距下次收菜还需 {wait_sec // 3600}:{(wait_sec % 3600) // 60:02d}:{wait_sec % 60:02d} "
+                    f"（>= {exit_min_wait // 60} 分钟），自动退出云游戏以节省时长..."
+                )
+                if self._exit_cloud_game_for_wait(context):
+                    sleep_sec = max(30, wait_sec - wake_lead)
+                    self._sleep_while_exited(context, sleep_sec, wake_lead)
+                    continue
+                print("[MaaCraft] 未确认退回 START 主页，回退为在线保活等待")
 
             self._sleep_with_keepalive(context, wait_sec, keepalive_interval)
 
