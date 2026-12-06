@@ -1,0 +1,669 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QThread, QTimer, Signal
+from ruamel.yaml import YAML
+from ruamel.yaml.comments import CommentedSeq
+
+from agent.craft_service import (
+    DEPARTMENTS,
+    DEPARTMENT_LABELS,
+    PROJECT_ROOT,
+    USER_CONFIG_PATH,
+    load_static_config,
+    load_user_config,
+)
+from agent.profit_service import (
+    PROFIT_EXCLUDE_PATH,
+    PROFIT_PLAN_PATH,
+    add_persisted_exclude,
+    fetch_best_hourly_plan,
+    load_cached_profit_plan,
+    load_persisted_excludes,
+    sync_plan_to_user_config,
+)
+
+
+GUI_SETTINGS_PATH = PROJECT_ROOT / "config" / "gui_settings.json"
+STASH_ALERT_PATH = PROJECT_ROOT / "config" / "stash_alert.json"
+RELEASE_MODE_PATH = PROJECT_ROOT / "config" / "release_mode.json"
+
+
+def load_release_info() -> tuple[bool, str]:
+    """检测是否为正式发布包（存在 config/release_mode.json 且 release=true）。"""
+    if not RELEASE_MODE_PATH.is_file():
+        return False, "dev"
+    try:
+        data = json.loads(RELEASE_MODE_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("release"):
+            return True, str(data.get("version") or "1.0.0")
+    except Exception:
+        pass
+    return False, "dev"
+
+DEFAULT_GUI_SETTINGS: dict[str, Any] = {
+    "env": "prod",
+    "controller": "auto",
+    "cdp_port": 9229,
+    "plan_mode": "profit",
+    "profit_level": "all",
+    "save_draw": False,
+    "theme": "dark",
+    "accent_color": "#00C896",
+    "minimize_to_tray": True,
+}
+
+
+@dataclass
+class BenchState:
+    dep: str
+    status: str = "unknown"  # unknown | crafting | idle | completed | stash_full
+    remaining_sec: int = 0
+    item_name: str = ""
+    note: str = ""
+
+
+class ProfitFetchWorker(QThread):
+    finished_plan = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, level: str = "all", top_n: int = 15, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.level = level
+        self.top_n = top_n
+
+    def run(self) -> None:
+        try:
+            plan = fetch_best_hourly_plan(level=self.level, top_n=self.top_n)
+            self.finished_plan.emit(plan)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+def _resolve_python_exe() -> str:
+    """即使 GUI 通过 pythonw.exe 启动，子进程也优先使用带标准输出管道的 python.exe。"""
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe":
+        cand = exe.with_name("python.exe")
+        if cand.is_file():
+            return str(cand)
+    return str(exe)
+
+
+def _decode_bytes_line(raw: bytes) -> str:
+    """优先按 UTF-8 解码，若遇到 Windows 原生 GBK/GB18030 输出则自动回退。"""
+    raw = raw.rstrip(b"\r\n")
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("gb18030", errors="replace")
+
+
+def _utf8_subprocess_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+class CaptureWorker(QThread):
+    captured = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, env_name: str, controller: str, cdp_port: int, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.env_name = env_name
+        self.controller = controller
+        self.cdp_port = cdp_port
+
+    def run(self) -> None:
+        try:
+            cmd = [
+                _resolve_python_exe(),
+                "-X",
+                "utf8",
+                str(PROJECT_ROOT / "capture_screen.py"),
+                "gui_snap",
+                "--env",
+                self.env_name,
+                "--no-ocr",
+            ]
+            if self.controller != "auto":
+                cmd.extend(["--controller", self.controller])
+            if self.cdp_port:
+                cmd.extend(["--cdp-port", str(self.cdp_port)])
+            proc = subprocess.run(
+                cmd,
+                cwd=str(PROJECT_ROOT),
+                env=_utf8_subprocess_env(),
+                capture_output=True,
+                timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode != 0:
+                raw_err = proc.stderr or proc.stdout or b""
+                lines = [_decode_bytes_line(l) for l in raw_err.splitlines() if l.strip()]
+                self.failed.emit(lines[-1] if lines else f"截图失败 (exit={proc.returncode})")
+                return
+            latest = self._latest_path()
+            if latest.is_file():
+                self.captured.emit(str(latest))
+            else:
+                self.failed.emit("未生成最新截图文件")
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+    def _latest_path(self) -> Path:
+        if self.env_name == "dev":
+            return PROJECT_ROOT / "captures" / "dev" / "latest.png"
+        return PROJECT_ROOT / "captures" / "latest.png"
+
+
+class WebhookTestWorker(QThread):
+    done = Signal(bool, str)
+
+    def __init__(self, webhook_url: str, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.webhook_url = webhook_url.strip()
+
+    def run(self) -> None:
+        if not self.webhook_url:
+            self.done.emit(False, "请先填写 Webhook 地址")
+            return
+        try:
+            msg = f"[DeltaForceMaa 测试通知] 满仓告警 Webhook 连通正常 ({datetime.now().strftime('%H:%M:%S')})"
+            body = json.dumps(
+                {
+                    "msg_type": "text",
+                    "msgtype": "text",
+                    "title": "三角洲特勤处测试通知",
+                    "content": {"text": msg},
+                    "text": {"content": msg},
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                self.webhook_url,
+                data=body,
+                headers={"Content-Type": "application/json; charset=utf-8"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=8):
+                pass
+            self.done.emit(True, "测试通知发送成功")
+        except Exception as exc:
+            self.done.emit(False, f"发送失败: {exc}")
+
+
+class AppState(QObject):
+    """全局业务状态与进程编排中心。"""
+
+    log_received = Signal(str)
+    task_state_changed = Signal(bool, str)  # running, task_label
+    benches_updated = Signal()
+    profit_plan_updated = Signal(dict)
+    excludes_updated = Signal(dict)
+    stash_alert_updated = Signal(dict)
+    screenshot_updated = Signal(str)
+    settings_updated = Signal(dict)
+    toast_requested = Signal(str, str, str)  # level(info|success|warning|error), title, content
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.is_release_mode, self.app_version = load_release_info()
+        self.static_cfg = load_static_config()
+        self.gui_settings = self._load_gui_settings()
+        self.profit_plan: dict[str, Any] = load_cached_profit_plan() or {}
+        self.excludes: dict[str, dict[str, Any]] = load_persisted_excludes()
+        self.stash_alert: dict[str, Any] = self._load_stash_alert()
+        self.benches: dict[str, BenchState] = {dep: BenchState(dep=dep) for dep in DEPARTMENTS}
+
+        self._runner_proc: QProcess | None = None
+        self._current_task_label: str = ""
+        self._stdout_buf: bytes = b""
+        self._last_capture_mtime: float = 0.0
+        self._last_alert_mtime: float = 0.0
+        self._workers: list[QThread] = []
+
+        # 1 秒心跳：驱动制造倒计时递减 + 监听截图/满仓告警文件更新
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(1000)
+        self._tick_timer.timeout.connect(self._on_second_tick)
+        self._tick_timer.start()
+
+        self._poll_files(force=True)
+
+    # ---------- 设置与配置读写 ----------
+
+    def _load_gui_settings(self) -> dict[str, Any]:
+        merged = dict(DEFAULT_GUI_SETTINGS)
+        if GUI_SETTINGS_PATH.is_file():
+            try:
+                data = json.loads(GUI_SETTINGS_PATH.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    merged.update(data)
+            except Exception:
+                pass
+        if self.is_release_mode:
+            merged["env"] = "prod"
+            merged["save_draw"] = False
+            if merged.get("controller") == "cdp":
+                merged["controller"] = "auto"
+        return merged
+
+    def save_gui_settings(self, updates: dict[str, Any]) -> None:
+        self.gui_settings.update(updates)
+        if self.is_release_mode:
+            self.gui_settings["env"] = "prod"
+            self.gui_settings["save_draw"] = False
+            if self.gui_settings.get("controller") == "cdp":
+                self.gui_settings["controller"] = "auto"
+        GUI_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        GUI_SETTINGS_PATH.write_text(
+            json.dumps(self.gui_settings, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        self.settings_updated.emit(dict(self.gui_settings))
+        self._poll_files(force=True)
+
+    def get_user_config(self) -> dict[str, Any]:
+        return load_user_config()
+
+    def save_user_config_fields(self, updates: dict[str, Any]) -> None:
+        ryaml = YAML()
+        ryaml.indent(mapping=2, sequence=4, offset=2)
+        ryaml.preserve_quotes = True
+        ryaml.width = 120
+        with USER_CONFIG_PATH.open("r", encoding="utf-8") as f:
+            ucfg = ryaml.load(f) or {}
+        for k, v in updates.items():
+            ucfg[k] = v
+        with USER_CONFIG_PATH.open("w", encoding="utf-8") as f:
+            ryaml.dump(ucfg, f)
+
+    def save_department_queue(self, dep: str, entries: list[tuple[str, int]]) -> None:
+        ryaml = YAML()
+        ryaml.indent(mapping=2, sequence=4, offset=2)
+        ryaml.preserve_quotes = True
+        ryaml.width = 120
+        with USER_CONFIG_PATH.open("r", encoding="utf-8") as f:
+            ucfg = ryaml.load(f) or {}
+        if not entries:
+            ucfg[dep] = None
+        else:
+            seq = CommentedSeq()
+            for name, qty in entries:
+                row = CommentedSeq([str(name), int(qty)])
+                row.fa.set_flow_style()
+                seq.append(row)
+            ucfg[dep] = seq
+        with USER_CONFIG_PATH.open("w", encoding="utf-8") as f:
+            ryaml.dump(ucfg, f)
+        self.toast_requested.emit("success", "队列已保存", f"{DEPARTMENT_LABELS[dep]} 静态制造队列已写入 user_config.yaml")
+
+    # ---------- 收益与排除管理 ----------
+
+    def refresh_profit_plan(self, level: str | None = None, top_n: int = 15) -> None:
+        lvl = level or str(self.gui_settings.get("profit_level", "all"))
+        worker = ProfitFetchWorker(level=lvl, top_n=top_n, parent=self)
+        self._track_worker(worker)
+
+        def on_ok(plan: dict[str, Any]) -> None:
+            self.profit_plan = plan
+            self.excludes = load_persisted_excludes()
+            self.profit_plan_updated.emit(plan)
+            self.excludes_updated.emit(self.excludes)
+            self.benches_updated.emit()
+            self.toast_requested.emit(
+                "success",
+                "行情已更新",
+                f"已获取最新 moligod 特勤处收益快照 ({plan.get('generated_at_text', '--')})",
+            )
+
+        def on_err(err: str) -> None:
+            self.toast_requested.emit("error", "拉取收益失败", err)
+
+        worker.finished_plan.connect(on_ok)
+        worker.failed.connect(on_err)
+        worker.start()
+
+    def sync_top1_to_queue(self) -> None:
+        if not self.profit_plan:
+            self.toast_requested.emit("warning", "暂无行情数据", "请先点击刷新行情")
+            return
+        try:
+            sync_plan_to_user_config(self.profit_plan)
+            self.toast_requested.emit("success", "已同步到静态队列", "已将各部门每小时利润第 1 名写入 user_config.yaml")
+        except Exception as exc:
+            self.toast_requested.emit("error", "同步失败", str(exc))
+
+    def add_exclude_item(self, item_name: str, dep: str = "", reason: str = "手动排除") -> None:
+        add_persisted_exclude(item_name, dep=dep, reason=reason)
+        self.excludes = load_persisted_excludes()
+        self.excludes_updated.emit(self.excludes)
+        self.toast_requested.emit("info", "已加入排除列表", f"后续联机利润规划将自动跳过 {item_name}")
+
+    def remove_exclude_item(self, item_name: str) -> None:
+        items = load_persisted_excludes()
+        if item_name in items:
+            del items[item_name]
+            payload = {
+                "description": "自动记录的存在制造门槛/未解锁/人工排除的特勤处物品，联机获取收益方案时自动跳过。",
+                "items": items,
+            }
+            PROFIT_EXCLUDE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            PROFIT_EXCLUDE_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            self.excludes = items
+            self.excludes_updated.emit(self.excludes)
+            self.toast_requested.emit("success", "已移出排除列表", f"已恢复 {item_name}，可重新刷新行情生效")
+
+    # ---------- 满仓告警 ----------
+
+    def _load_stash_alert(self) -> dict[str, Any]:
+        if not STASH_ALERT_PATH.is_file():
+            return {}
+        try:
+            data = json.loads(STASH_ALERT_PATH.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def clear_stash_alert(self) -> None:
+        if STASH_ALERT_PATH.is_file():
+            STASH_ALERT_PATH.unlink(missing_ok=True)
+        self.stash_alert = {}
+        self._last_alert_mtime = 0.0
+        for b in self.benches.values():
+            if b.status == "stash_full":
+                b.status = "completed"
+        self.stash_alert_updated.emit({})
+        self.benches_updated.emit()
+        self.toast_requested.emit("success", "已清除满仓告警", "清理仓库后可点击单次收菜继续领取")
+
+    # ---------- 云游戏外壳与截图 ----------
+
+    def launch_cloud_shell(self, env_name: str | None = None) -> None:
+        env = "prod" if self.is_release_mode else (env_name or str(self.gui_settings.get("env", "prod")))
+        cmd = [_resolve_python_exe(), "-X", "utf8", str(PROJECT_ROOT / "launch_cloud_shell.py"), "--env", env]
+        try:
+            subprocess.Popen(
+                cmd,
+                cwd=str(PROJECT_ROOT),
+                env=_utf8_subprocess_env(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            tag = "" if self.is_release_mode else f" ({env.upper()})"
+            self.log_received.emit(f"[GUI] 已启动云游戏外壳{tag}")
+            self.toast_requested.emit(
+                "success",
+                f"已启动云游戏外壳{tag}",
+                "浏览器窗口正在打开，如已登录可直接点击自动进特勤处或启动挂机",
+            )
+        except Exception as exc:
+            self.toast_requested.emit("error", "启动外壳失败", str(exc))
+
+    def capture_now(self) -> None:
+        env = str(self.gui_settings.get("env", "prod"))
+        ctrl = str(self.gui_settings.get("controller", "auto"))
+        port = int(self.gui_settings.get("cdp_port", 9229))
+        worker = CaptureWorker(env, ctrl, port, parent=self)
+        self._track_worker(worker)
+
+        def on_ok(path: str) -> None:
+            self.screenshot_updated.emit(path)
+            self.log_received.emit(f"[GUI] 已刷新实时截图: {path}")
+
+        def on_err(err: str) -> None:
+            self.toast_requested.emit("warning", "截图失败", err)
+            self.log_received.emit(f"[GUI] ⚠️ 截图失败: {err}")
+
+        worker.captured.connect(on_ok)
+        worker.failed.connect(on_err)
+        worker.start()
+
+    def test_webhook(self, url: str) -> None:
+        worker = WebhookTestWorker(url, parent=self)
+        self._track_worker(worker)
+
+        def on_done(ok: bool, msg: str) -> None:
+            self.toast_requested.emit("success" if ok else "error", "Webhook 测试", msg)
+
+        worker.done.connect(on_done)
+        worker.start()
+
+    # ---------- MaaFramework 任务进程控制 ----------
+
+    @property
+    def is_running(self) -> bool:
+        return self._runner_proc is not None and self._runner_proc.state() != QProcess.ProcessState.NotRunning
+
+    def start_maa_task(self, task_name: str, task_label: str, *, dry_run: bool = False) -> None:
+        if self.is_running:
+            self.toast_requested.emit("warning", "任务正在运行", f"当前正在执行：{self._current_task_label}，请先停止")
+            return
+
+        env_name = str(self.gui_settings.get("env", "prod"))
+        ctrl = str(self.gui_settings.get("controller", "auto"))
+        cdp_port = int(self.gui_settings.get("cdp_port", 9229))
+        level = str(self.gui_settings.get("profit_level", "all"))
+        save_draw = bool(self.gui_settings.get("save_draw", False))
+        ucfg = self.get_user_config()
+        keepalive = int(ucfg.get("cloud_keepalive_interval") or 180)
+
+        args = [
+            "-X",
+            "utf8",
+            "-u",
+            str(PROJECT_ROOT / "maa_runner.py"),
+            "--env",
+            env_name,
+            "--task",
+            task_name,
+            "--level",
+            level,
+            "--keepalive",
+            str(keepalive),
+            "--cdp-port",
+            str(cdp_port),
+        ]
+        if ctrl != "auto":
+            args.extend(["--controller", ctrl])
+        if dry_run:
+            args.append("--dry-run")
+        if save_draw:
+            args.append("--save-draw")
+        else:
+            args.append("--no-save-draw")
+
+        proc = QProcess(self)
+        proc.setWorkingDirectory(str(PROJECT_ROOT))
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+
+        qenv = QProcessEnvironment.systemEnvironment()
+        qenv.insert("PYTHONUTF8", "1")
+        qenv.insert("PYTHONIOENCODING", "utf-8")
+        qenv.insert("PYTHONUNBUFFERED", "1")
+        proc.setProcessEnvironment(qenv)
+
+        proc.readyReadStandardOutput.connect(self._on_proc_output)
+        proc.finished.connect(self._on_proc_finished)
+        proc.errorOccurred.connect(self._on_proc_error)
+
+        self._runner_proc = proc
+        self._current_task_label = task_label
+        self._stdout_buf = b""
+
+        if self.is_release_mode:
+            self.log_received.emit(f"═══ 启动任务 [{task_label}] ═══")
+        else:
+            self.log_received.emit(f"═══ 启动任务 [{task_label}] ({env_name.upper()} / {task_name}) ═══")
+        self.task_state_changed.emit(True, task_label)
+        proc.start(_resolve_python_exe(), args)
+
+    def stop_maa_task(self) -> None:
+        if not self.is_running or self._runner_proc is None:
+            return
+        self.log_received.emit("[GUI] 正在停止当前任务...")
+        self._runner_proc.terminate()
+        QTimer.singleShot(2500, self._force_kill_if_still_running)
+
+    def _force_kill_if_still_running(self) -> None:
+        if self._runner_proc is not None and self._runner_proc.state() != QProcess.ProcessState.NotRunning:
+            self._runner_proc.kill()
+
+    def _on_proc_output(self) -> None:
+        if self._runner_proc is None:
+            return
+        self._stdout_buf += bytes(self._runner_proc.readAllStandardOutput())
+        while b"\n" in self._stdout_buf:
+            raw_line, self._stdout_buf = self._stdout_buf.split(b"\n", 1)
+            clean = _decode_bytes_line(raw_line)
+            if clean:
+                self.log_received.emit(clean)
+                self._parse_log_line(clean)
+
+    def _on_proc_finished(self, exit_code: int, _exit_status: QProcess.ExitStatus) -> None:
+        if self._stdout_buf.strip():
+            clean = _decode_bytes_line(self._stdout_buf)
+            if clean:
+                self.log_received.emit(clean)
+                self._parse_log_line(clean)
+            self._stdout_buf = b""
+
+        label = self._current_task_label
+        self._runner_proc = None
+        self._current_task_label = ""
+        self.task_state_changed.emit(False, "")
+        self.log_received.emit(f"═══ 任务结束 [{label}] (exit={exit_code}) ═══")
+
+        # 刷新磁盘状态（收益缓存、排除列表、满仓告警）
+        cached = load_cached_profit_plan()
+        if cached:
+            self.profit_plan = cached
+            self.profit_plan_updated.emit(cached)
+        self.excludes = load_persisted_excludes()
+        self.excludes_updated.emit(self.excludes)
+        self._poll_files(force=True)
+
+        if exit_code == 0:
+            self.toast_requested.emit("success", "任务执行完成", f"{label} 已完成")
+        else:
+            self.toast_requested.emit("warning", "任务已中止或失败", f"{label} 退出码: {exit_code}")
+
+    def _on_proc_error(self, err: QProcess.ProcessError) -> None:
+        if err == QProcess.ProcessError.FailedToStart:
+            self.log_received.emit("[GUI] ❌ 无法启动 maa_runner.py 进程")
+            self.toast_requested.emit("error", "启动失败", "无法启动 Python 子进程，请检查环境")
+
+    # ---------- 解析 MaaCraft 实时日志更新 4 制造台卡片 ----------
+
+    _RE_BENCH_LINE = re.compile(r"-\s+\S+\((tech|work|medical|armor)\s*\):\s*(.+)")
+    _RE_TIME = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})")
+    _RE_CRAFT_START = re.compile(r"开始制造\s+(.+)$")
+
+    def _parse_log_line(self, line: str) -> None:
+        m = self._RE_BENCH_LINE.search(line)
+        if m:
+            dep = m.group(1)
+            rest = m.group(2)
+            b = self.benches[dep]
+            if "仓库满" in rest:
+                b.status = "stash_full"
+                b.remaining_sec = 0
+                b.note = "仓库空间不足，等待人工清仓"
+            elif "空闲中" in rest:
+                b.status = "idle"
+                b.remaining_sec = 0
+                b.note = "当前空闲"
+            elif "已完成" in rest:
+                b.status = "completed"
+                b.remaining_sec = 0
+                b.note = "已完成，待领取"
+            else:
+                tm = self._RE_TIME.search(rest)
+                if tm:
+                    h, mm, ss = int(tm.group(1)), int(tm.group(2)), int(tm.group(3))
+                    b.status = "crafting"
+                    b.remaining_sec = h * 3600 + mm * 60 + ss
+                    b.note = "制造中"
+            self.benches_updated.emit()
+            return
+
+        if "特勤处满仓告警" in line:
+            for dep in DEPARTMENTS:
+                if f"({dep})" in line:
+                    self.benches[dep].status = "stash_full"
+                    self.benches[dep].note = "仓库空间不足"
+                    self.benches_updated.emit()
+                    break
+
+    # ---------- 定时器与文件监听 ----------
+
+    def _on_second_tick(self) -> None:
+        changed = False
+        for b in self.benches.values():
+            if b.status == "crafting" and b.remaining_sec > 0:
+                b.remaining_sec -= 1
+                if b.remaining_sec == 0:
+                    b.status = "completed"
+                    b.note = "预计已完工，待领取"
+                changed = True
+        if changed:
+            self.benches_updated.emit()
+        self._poll_files(force=False)
+
+    def _latest_capture_path(self) -> Path:
+        prod_p = PROJECT_ROOT / "captures" / "latest.png"
+        if self.is_release_mode:
+            return prod_p
+        env = str(self.gui_settings.get("env", "prod"))
+        dev_p = PROJECT_ROOT / "captures" / "dev" / "latest.png"
+        if env == "dev" and dev_p.is_file():
+            return dev_p
+        if prod_p.is_file():
+            return prod_p
+        return dev_p if dev_p.is_file() else prod_p
+
+    def _poll_files(self, *, force: bool) -> None:
+        # 1. 最新截图
+        cap = self._latest_capture_path()
+        if cap.is_file():
+            mtime = cap.stat().st_mtime
+            if force or mtime != self._last_capture_mtime:
+                self._last_capture_mtime = mtime
+                self.screenshot_updated.emit(str(cap))
+
+        # 2. 满仓告警文件
+        if STASH_ALERT_PATH.is_file():
+            mtime = STASH_ALERT_PATH.stat().st_mtime
+            if force or mtime != self._last_alert_mtime:
+                self._last_alert_mtime = mtime
+                self.stash_alert = self._load_stash_alert()
+                blocked = self.stash_alert.get("blocked_departments") or {}
+                for dep in blocked:
+                    if dep in self.benches:
+                        self.benches[dep].status = "stash_full"
+                        self.benches[dep].note = str(blocked[dep].get("reason") or "仓库空间不足")
+                self.stash_alert_updated.emit(self.stash_alert)
+                self.benches_updated.emit()
+        elif self._last_alert_mtime != 0.0 or (force and self.stash_alert):
+            self._last_alert_mtime = 0.0
+            self.stash_alert = {}
+            self.stash_alert_updated.emit({})
+
+    def _track_worker(self, worker: QThread) -> None:
+        self._workers.append(worker)
+        worker.finished.connect(lambda: self._workers.remove(worker) if worker in self._workers else None)
