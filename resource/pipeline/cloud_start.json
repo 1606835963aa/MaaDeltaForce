@@ -1,0 +1,155 @@
+{
+    "CloudStartEntry": {
+        "recognition": "DirectHit",
+        "action": "DoNothing",
+        "timeout": 180000,
+        "rate_limit": 1500,
+        "next": [
+            "BlackSiteCraftPageReady",
+            "CloudGameLobbyReady",
+            "[JumpBack]PopupDismissEventContinue",
+            "[JumpBack]ReadyRoomPressTab",
+            "[JumpBack]ModeSelectConfirmEnterHazard",
+            "[JumpBack]ModeSelectEnterHazard",
+            "[JumpBack]ModeSelectFocusHazardCard",
+            "[JumpBack]ModeSelectSwitchToPermanentTab",
+            "[JumpBack]LauncherClickLaunch",
+            "[JumpBack]CloudStartClickLaunch",
+            "[JumpBack]CloudStartClickReconnect",
+            "[JumpBack]CloudStartWaitQueue",
+            "[JumpBack]GamePreloadingWait",
+            "CloudStartLoginRequired"
+        ]
+    },
+    "GamePreloadingWait": {
+        "recognition": "OCR",
+        "expected": "正在预加载|资源加载|正在登录|正在连接",
+        "roi": [
+            20,
+            640,
+            450,
+            75
+        ],
+        "action": "DoNothing",
+        "post_delay": 3000
+    },
+    "LauncherSidebarAnchor": {
+        "recognition": "OCR",
+        "expected": "生涯",
+        "roi": [
+            125,
+            190,
+            60,
+            40
+        ],
+        "action": "DoNothing"
+    },
+    "LauncherLaunchBtn": {
+        "recognition": "OCR",
+        "expected": "启动",
+        "roi": [
+            940,
+            595,
+            165,
+            55
+        ],
+        "action": "DoNothing"
+    },
+    "LauncherClickLaunch": {
+        "recognition": "And",
+        "all_of": [
+            "LauncherSidebarAnchor",
+            "LauncherLaunchBtn"
+        ],
+        "box_index": 1,
+        "action": "Click",
+        "post_delay": 4000
+    },
+    "CloudGameLobbyReady": {
+        "recognition": "OCR",
+        "expected": [
+            "开始游戏",
+            "特勤处"
+        ],
+        "roi": [
+            40,
+            10,
+            680,
+            65
+        ],
+        "action": "DoNothing"
+    },
+    "CloudStartClickLaunch": {
+        "recognition": "OCR",
+        "expected": [
+            "启动游戏",
+            "立即启动",
+            "进入游戏",
+            "秒玩",
+            "继续游戏"
+        ],
+        "roi": [
+            100,
+            120,
+            1175,
+            595
+        ],
+        "action": "Click",
+        "post_delay": 3000
+    },
+    "CloudStartClickReconnect": {
+        "recognition": "OCR",
+        "expected": [
+            "重新连接",
+            "重连",
+            "重新启动"
+        ],
+        "roi": [
+            300,
+            200,
+            680,
+            360
+        ],
+        "action": "Click",
+        "post_delay": 3000
+    },
+    "CloudStartWaitQueue": {
+        "recognition": "OCR",
+        "expected": [
+            "排队",
+            "预计等待",
+            "正在启动",
+            "正在分配",
+            "连接中",
+            "加载中",
+            "游戏进程已启动",
+            "窗口拉起"
+        ],
+        "roi": [
+            200,
+            150,
+            880,
+            450
+        ],
+        "action": "DoNothing",
+        "post_delay": 3000
+    },
+    "CloudStartLoginRequired": {
+        "recognition": "OCR",
+        "expected": [
+            "扫码登录",
+            "微信登录",
+            "QQ登录"
+        ],
+        "roi": [
+            250,
+            120,
+            780,
+            480
+        ],
+        "action": "StopTask",
+        "focus": {
+            "Node.Recognition.Succeeded": "START 云游戏尚未登录，请先在套壳窗口中手动扫码登录后重试。"
+        }
+    }
+}

@@ -1,0 +1,310 @@
+{
+    "interface_version": 2,
+    "name": "DeltaForceMaa",
+    "label": "三角洲行动特勤处助手 (MaaFramework)",
+    "version": "v1.0.0",
+    "github": "https://github.com/quensol/DeltaForceSS",
+    "description": "基于 MaaFramework + Edge WebView2 套壳浏览器的《三角洲行动》特勤处后台自动制造工具。",
+    "agent": {
+        "child_exec": ".venv/Scripts/python.exe",
+        "child_args": [
+            "agent/main.py"
+        ]
+    },
+    "pretask": [
+        {
+            "name": "LaunchCloudShell",
+            "label": "启动云游戏套壳浏览器",
+            "description": "使用 maaend-cloud.exe 打开腾讯 START 云游戏《三角洲行动》页面。",
+            "controller": [
+                "CloudWeb"
+            ],
+            "exec": ".venv/Scripts/python.exe",
+            "args": [
+                "launch_cloud_shell.py",
+                "--url",
+                "https://start.qq.com/game/special-all/?ADTAG=10000000#/game/600185?pass=1"
+            ]
+        }
+    ],
+    "controller": [
+        {
+            "name": "CloudWeb",
+            "label": "云三角洲 (START 网页外壳 - 后台)",
+            "description": "通过 maaend-cloud.exe WebView2 外壳后台运行腾讯 START 云游戏，不抢占鼠键。",
+            "type": "Win32",
+            "display_short_side": 720,
+            "win32": {
+                "class_regex": "^MaaEnd\\.CloudShell$",
+                "window_regex": "^DeltaForce CloudShell",
+                "screencap": "PrintWindow",
+                "mouse": "PostMessage",
+                "keyboard": "PostMessage"
+            }
+        },
+        {
+            "name": "Win32-Native",
+            "label": "本地 PC 客户端 (前台)",
+            "description": "直连本地《三角洲行动》客户端窗口。",
+            "type": "Win32",
+            "display_short_side": 720,
+            "permission_required": true,
+            "win32": {
+                "class_regex": "^UnrealWindow$",
+                "window_regex": "三角洲行动",
+                "screencap": "DXGI_DesktopDup_Window",
+                "mouse": "Seize",
+                "keyboard": "Seize"
+            }
+        }
+    ],
+    "resource": [
+        {
+            "name": "CN",
+            "label": "国服资源",
+            "description": "国服特勤处自动制造与 START 云游戏流水线（含 PP-OCRv6 模型）。",
+            "path": [
+                "./resource"
+            ]
+        }
+    ],
+    "task": [
+        {
+            "name": "CloudStart",
+            "label": "云游戏自动进入",
+            "description": "在 START 云游戏网页中自动点击启动/等待排队并进入游戏。",
+            "entry": "CloudStartEntry",
+            "controller": [
+                "CloudWeb"
+            ]
+        },
+        {
+            "name": "EnterBlackSite",
+            "label": "进入特勤处制造页",
+            "description": "从游戏大厅自动切换到「特勤处 → 升级制造」界面。",
+            "entry": "EnterBlackSiteEntry",
+            "default_check": true
+        },
+        {
+            "name": "FetchCraftingProfits",
+            "label": "联机获取每小时最高利润方案",
+            "description": "从 moligod.com 拉取实时特勤处行情，按每小时利润生成四台 Top-5 方案并缓存到 config/profit_plan.json。",
+            "entry": "BlackSiteFetchProfitsEntry",
+            "option": [
+                "ProfitFacilityLevel"
+            ]
+        },
+        {
+            "name": "BlackSiteProfitCraft",
+            "label": "特勤处自动制造（实时最高每小时利润·单轮）",
+            "description": "联机拉取每小时利润最高方案，自动收菜并按 Top-5 顺延补购材料与启动制造。",
+            "entry": "BlackSiteProfitCraftEntry",
+            "default_check": true,
+            "option": [
+                "ProfitFacilityLevel"
+            ]
+        },
+        {
+            "name": "BlackSiteProfitLoop",
+            "label": "特勤处无人值守循环（每轮刷新最高利润）",
+            "description": "每轮制造前自动联机刷新实时最高每小时利润方案，等待期间定时后台保活。",
+            "entry": "BlackSiteProfitLoopEntry",
+            "option": [
+                "ProfitFacilityLevel",
+                "KeepAliveInterval"
+            ]
+        },
+        {
+            "name": "BlackSiteAutoCraft",
+            "label": "特勤处自动制造（按 user_config 队列·单轮）",
+            "description": "检查四个制造部门状态，收取已完成物品并按 user_config.yaml 队列自动购买材料并开始制造。",
+            "entry": "BlackSiteAutoCraftEntry",
+            "default_check": false,
+            "option": [
+                "CraftMode"
+            ]
+        },
+        {
+            "name": "BlackSiteCraftLoop",
+            "label": "特勤处无人值守循环挂机",
+            "description": "自动执行制造并根据最短剩余时间定时保活等待、到期自动下一轮。",
+            "entry": "BlackSiteCraftLoopEntry",
+            "option": [
+                "KeepAliveInterval"
+            ]
+        }
+    ],
+    "option": {
+        "ProfitFacilityLevel": {
+            "type": "select",
+            "label": "制造台等级（联机收益折算）",
+            "description": "按你的制造台等级过滤并折算每小时利润。",
+            "default_case": "All",
+            "cases": [
+                {
+                    "name": "All",
+                    "label": "满级 / 自动最高可用 (all)",
+                    "pipeline_override": {
+                        "BlackSiteFetchProfitsEntry": {
+                            "custom_action_param": {
+                                "level": "all"
+                            }
+                        },
+                        "BlackSiteProfitCraftEntry": {
+                            "custom_action_param": {
+                                "profit_level": "all"
+                            }
+                        },
+                        "BlackSiteProfitLoopEntry": {
+                            "custom_action_param": {
+                                "profit_level": "all"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Lv3",
+                    "label": "3 级制造台",
+                    "pipeline_override": {
+                        "BlackSiteFetchProfitsEntry": {
+                            "custom_action_param": {
+                                "level": 3
+                            }
+                        },
+                        "BlackSiteProfitCraftEntry": {
+                            "custom_action_param": {
+                                "profit_level": 3
+                            }
+                        },
+                        "BlackSiteProfitLoopEntry": {
+                            "custom_action_param": {
+                                "profit_level": 3
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Lv2",
+                    "label": "2 级制造台",
+                    "pipeline_override": {
+                        "BlackSiteFetchProfitsEntry": {
+                            "custom_action_param": {
+                                "level": 2
+                            }
+                        },
+                        "BlackSiteProfitCraftEntry": {
+                            "custom_action_param": {
+                                "profit_level": 2
+                            }
+                        },
+                        "BlackSiteProfitLoopEntry": {
+                            "custom_action_param": {
+                                "profit_level": 2
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Lv1",
+                    "label": "1 级制造台",
+                    "pipeline_override": {
+                        "BlackSiteFetchProfitsEntry": {
+                            "custom_action_param": {
+                                "level": 1
+                            }
+                        },
+                        "BlackSiteProfitCraftEntry": {
+                            "custom_action_param": {
+                                "profit_level": 1
+                            }
+                        },
+                        "BlackSiteProfitLoopEntry": {
+                            "custom_action_param": {
+                                "profit_level": 1
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "CraftMode": {
+            "type": "select",
+            "label": "执行模式",
+            "description": "选择只读检测状态还是执行实际收菜与制造。",
+            "default_case": "RunCraft",
+            "cases": [
+                {
+                    "name": "RunCraft",
+                    "label": "正常收菜并制造",
+                    "pipeline_override": {
+                        "BlackSiteAutoCraftEntry": {
+                            "custom_action_param": {
+                                "dry_run": false,
+                                "loop": false
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "DryRun",
+                    "label": "仅识别状态（不点击制造）",
+                    "pipeline_override": {
+                        "BlackSiteAutoCraftEntry": {
+                            "custom_action_param": {
+                                "dry_run": true,
+                                "loop": false
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "KeepAliveInterval": {
+            "type": "select",
+            "label": "云游戏后台保活间隔",
+            "description": "等待制造完成期间，每隔一段时间在空白区域轻移鼠标防止云游戏断线。",
+            "default_case": "180s",
+            "cases": [
+                {
+                    "name": "180s",
+                    "label": "每 3 分钟保活一次",
+                    "pipeline_override": {
+                        "BlackSiteCraftLoopEntry": {
+                            "custom_action_param": {
+                                "dry_run": false,
+                                "loop": true,
+                                "keepalive_interval": 180
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "300s",
+                    "label": "每 5 分钟保活一次",
+                    "pipeline_override": {
+                        "BlackSiteCraftLoopEntry": {
+                            "custom_action_param": {
+                                "dry_run": false,
+                                "loop": true,
+                                "keepalive_interval": 300
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Off",
+                    "label": "关闭保活",
+                    "pipeline_override": {
+                        "BlackSiteCraftLoopEntry": {
+                            "custom_action_param": {
+                                "dry_run": false,
+                                "loop": true,
+                                "keepalive_interval": 0
+                            }
+                        }
+                    }
+                }
+            ]
+        }
+    }
+}

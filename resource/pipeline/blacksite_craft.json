@@ -1,0 +1,288 @@
+{
+    "EnterBlackSiteEntry": {
+        "recognition": "DirectHit",
+        "action": "DoNothing",
+        "timeout": 180000,
+        "next": [
+            "BlackSiteCraftPageReady",
+            "[JumpBack]PopupDismissEscMenu",
+            "[JumpBack]PopupDismissEventContinue",
+            "[JumpBack]ReadyRoomPressTab",
+            "[JumpBack]ModeSelectConfirmEnterHazard",
+            "[JumpBack]ModeSelectEnterHazard",
+            "[JumpBack]ModeSelectFocusHazardCard",
+            "[JumpBack]ModeSelectSwitchToPermanentTab",
+            "[JumpBack]LauncherClickLaunch",
+            "[JumpBack]GamePreloadingWait",
+            "[JumpBack]BlackSiteClickUpgradeCraftTab",
+            "[JumpBack]BlackSiteClickTopTab",
+            "[JumpBack]CloudStartClickLaunch",
+            "[JumpBack]CloudStartClickReconnect",
+            "[JumpBack]CloudStartWaitQueue",
+            "CloudStartLoginRequired"
+        ]
+    },
+    "BlackSiteCraftPageReady": {
+        "recognition": "OCR",
+        "expected": "技术中心",
+        "roi": [
+            110,
+            155,
+            110,
+            45
+        ],
+        "action": "DoNothing"
+    },
+    "BlackSiteClickTopTab": {
+        "recognition": "OCR",
+        "expected": "特勤处",
+        "roi": [
+            460,
+            10,
+            220,
+            60
+        ],
+        "action": "Click",
+        "post_delay": 1000
+    },
+    "BlackSiteClickUpgradeCraftTab": {
+        "recognition": "OCR",
+        "expected": "升级制造",
+        "roi": [
+            50,
+            50,
+            160,
+            50
+        ],
+        "action": "Click",
+        "post_delay": 800
+    },
+    "BlackSiteFetchProfitsEntry": {
+        "recognition": "DirectHit",
+        "action": "Custom",
+        "custom_action": "BlackSiteFetchProfitsAction",
+        "custom_action_param": {
+            "level": "all",
+            "top_n": 5,
+            "min_hourly_profit": 0,
+            "sync_user_config": false
+        }
+    },
+    "BlackSiteProfitCraftEntry": {
+        "recognition": "DirectHit",
+        "action": "Custom",
+        "custom_action": "BlackSiteCraftOrchestrator",
+        "custom_action_param": {
+            "dry_run": false,
+            "loop": false,
+            "use_profit_plan": true,
+            "refresh_profit": true,
+            "profit_level": "all",
+            "profit_top_n": 5,
+            "profit_min_hourly": 0
+        }
+    },
+    "BlackSiteProfitLoopEntry": {
+        "recognition": "DirectHit",
+        "action": "Custom",
+        "custom_action": "BlackSiteCraftOrchestrator",
+        "custom_action_param": {
+            "dry_run": false,
+            "loop": true,
+            "use_profit_plan": true,
+            "refresh_profit": true,
+            "profit_level": "all",
+            "profit_top_n": 5,
+            "profit_min_hourly": 0,
+            "keepalive_interval": 180
+        }
+    },
+    "BlackSiteAutoCraftEntry": {
+        "recognition": "DirectHit",
+        "action": "Custom",
+        "custom_action": "BlackSiteCraftOrchestrator",
+        "custom_action_param": {
+            "dry_run": false,
+            "loop": false
+        }
+    },
+    "BlackSiteCraftLoopEntry": {
+        "recognition": "DirectHit",
+        "action": "Custom",
+        "custom_action": "BlackSiteCraftOrchestrator",
+        "custom_action_param": {
+            "dry_run": false,
+            "loop": true,
+            "keepalive_interval": 180
+        }
+    },
+    "BlackSiteDetectStashFull": {
+        "recognition": "OCR",
+        "expected": "仓库空间不足|空间不足|仓库已满|容量不足|空间不够|无法领取",
+        "roi": [
+            480,
+            85,
+            320,
+            60
+        ],
+        "action": "DoNothing"
+    },
+    "BlackSiteDismissPopupConfirm": {
+        "recognition": "OCR",
+        "expected": "确定|确认|知道了|关闭",
+        "roi": [
+            400,
+            340,
+            480,
+            240
+        ],
+        "action": "Click",
+        "post_delay": 800
+    },
+    "BlackSiteScanFreeStatus": {
+        "recognition": "OCR",
+        "expected": "空闲",
+        "roi": [
+            150,
+            282,
+            72,
+            38
+        ],
+        "action": "DoNothing"
+    },
+    "BlackSiteScanTimer": {
+        "recognition": "OCR",
+        "expected": "\\d{1,2}:\\d{2}:\\d{2}",
+        "roi": [
+            100,
+            308,
+            84,
+            32
+        ],
+        "action": "DoNothing"
+    },
+    "BlackSiteScanItemList": {
+        "recognition": "OCR",
+        "roi": [
+            50,
+            95,
+            330,
+            580
+        ],
+        "action": "DoNothing"
+    },
+    "BlackSiteReadActionButton": {
+        "recognition": "OCR",
+        "roi": [
+            1015,
+            608,
+            215,
+            50
+        ],
+        "action": "DoNothing"
+    },
+    "BlackSiteReadActionHint": {
+        "recognition": "OCR",
+        "roi": [
+            940,
+            572,
+            325,
+            38
+        ],
+        "action": "DoNothing"
+    },
+    "BlackSiteBuyModalTitle": {
+        "recognition": "OCR",
+        "expected": "一键补齐",
+        "roi": [
+            220,
+            140,
+            230,
+            55
+        ],
+        "action": "DoNothing"
+    },
+    "BlackSiteScanPrice": {
+        "recognition": "OCR",
+        "expected": "[\\d,]+",
+        "roi": [
+            530,
+            470,
+            220,
+            60
+        ],
+        "action": "DoNothing"
+    },
+    "BlackSiteDetectBuyIcon": {
+        "recognition": "ColorMatch",
+        "method": 6,
+        "lower": [
+            180
+        ],
+        "upper": [
+            255
+        ],
+        "count": 28,
+        "roi": [
+            564,
+            571,
+            24,
+            24
+        ],
+        "action": "DoNothing"
+    },
+    "BlackSiteClickAt": {
+        "recognition": "DirectHit",
+        "action": "Click",
+        "target": [
+            73,
+            360
+        ],
+        "target_method": "Center",
+        "pre_delay": 80,
+        "post_delay": 200
+    },
+    "BlackSiteHoverAt": {
+        "recognition": "DirectHit",
+        "action": "Swipe",
+        "begin": [
+            73,
+            360
+        ],
+        "end": [
+            73,
+            360
+        ],
+        "duration": 60,
+        "only_hover": true,
+        "pre_delay": 50,
+        "post_delay": 100
+    },
+    "BlackSiteScrollListDown": {
+        "recognition": "DirectHit",
+        "action": "Scroll",
+        "target": [
+            220,
+            360
+        ],
+        "dx": 0,
+        "dy": -120,
+        "repeat": 5,
+        "repeat_delay": 100,
+        "post_delay": 500
+    },
+    "BlackSitePressEsc": {
+        "recognition": "DirectHit",
+        "action": "ClickKey",
+        "key": 27,
+        "pre_delay": 80,
+        "post_delay": 1200
+    },
+    "BlackSitePressSpace": {
+        "recognition": "DirectHit",
+        "action": "ClickKey",
+        "key": 32,
+        "pre_delay": 80,
+        "post_delay": 1500
+    }
+}
