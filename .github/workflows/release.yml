@@ -1,0 +1,140 @@
+name: Build & Release Windows Portable
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v, e.g. 1.0.1)"
+        required: true
+        default: "1.0.1"
+      publish_release:
+        description: "Publish GitHub Release (only for manual runs)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Portable & Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+            $ver = $tag.TrimStart("v")
+            $pub = "true"
+          } else {
+            $ver = "${{ inputs.version }}".TrimStart("v")
+            $tag = "v$ver"
+            $pub = "${{ inputs.publish_release }}".ToLower()
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "publish=$pub" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Target version=$ver, tag=$tag, publish=$pub"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Verify MinGW-w64 (gcc / windres)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\msys64\mingw64\bin\gcc.exe") {
+              "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+              $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+            } elseif (Test-Path "C:\mingw64\bin\gcc.exe") {
+              "C:\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+              $env:PATH = "C:\mingw64\bin;$env:PATH"
+            }
+          }
+          gcc --version
+          windres --version
+
+      - name: Build zero-dependency portable package
+        shell: pwsh
+        run: |
+          python -X utf8 -u tools\build_release.py --version "${{ steps.meta.outputs.version }}" --index-url "https://pypi.org/simple"
+
+      - name: Run standalone portable smoke test (isolated PATH)
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $portable = (Resolve-Path "release\DeltaForceMaa-v$ver-win64-portable").Path
+          $oldPath = $env:PATH
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          $env:PYTHONHOME = ""
+          $env:PYTHONPATH = ""
+          & "$portable\runtime\python.exe" -X utf8 "tools\ci_verify.py" --mode portable --portable-dir "$portable"
+          $code = $LASTEXITCODE
+          $env:PATH = $oldPath
+          if ($code -ne 0) { exit $code }
+
+      - name: Build Inno Setup Windows installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $cand = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $cand) { $iscc = $cand }
+          } else {
+            $iscc = $iscc.Source
+          }
+          if ($iscc) {
+            & $iscc "/DAppVersion=${{ steps.meta.outputs.version }}" "tools\installer\DeltaForceMaa.iss"
+          } else {
+            Write-Warning "Inno Setup ISCC.exe not found; skipping installer build."
+          }
+
+      - name: Generate SHA256 checksums
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $files = Get-ChildItem "release" -File | Where-Object { $_.Extension -in ".zip", ".exe" }
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($f.Name)"
+          }
+          $lines | Out-File -FilePath "release\SHA256SUMS.txt" -Encoding utf8
+          Get-Content "release\SHA256SUMS.txt"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MaaDeltaForce-v${{ steps.meta.outputs.version }}-win64
+          path: |
+            release\DeltaForceMaa-v${{ steps.meta.outputs.version }}-win64-portable.zip
+            release\MaaDeltaForce-Setup-v${{ steps.meta.outputs.version }}-win64.exe
+            release\SHA256SUMS.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: MaaDeltaForce ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release\DeltaForceMaa-v${{ steps.meta.outputs.version }}-win64-portable.zip
+            release\MaaDeltaForce-Setup-v${{ steps.meta.outputs.version }}-win64.exe
+            release\SHA256SUMS.txt

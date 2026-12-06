@@ -1,12 +1,15 @@
-; DeltaForceMaa Windows Inno Setup 6 安装包脚本
-; 前置条件：先运行 python tools\build_release.py --version 1.0.0 生成便携目录
-; 然后在 Inno Setup Compiler 中打开此脚本并按 Ctrl+F9 编译，即可生成 DeltaForceMaa-Setup-v1.0.0-win64.exe
+; MaaDeltaForce Windows Inno Setup 6 安装包脚本
+; 命令行编译示例：
+;   iscc /DAppVersion=1.0.0 tools\installer\DeltaForceMaa.iss
 
-#define AppName "DeltaForceMaa"
-#define AppVersion "1.0.0"
-#define AppPublisher "DeltaForceMaa"
+#ifndef AppVersion
+  #define AppVersion "1.0.0"
+#endif
+
+#define AppName "MaaDeltaForce"
+#define AppPublisher "MaaDeltaForce"
 #define AppExeName "DeltaForceMaa.exe"
-#define SourceDir "..\..\release\DeltaForceMaa-v1.0.0-win64-portable"
+#define SourceDir "..\..\release\DeltaForceMaa-v" + AppVersion + "-win64-portable"
 
 [Setup]
 AppId={{8D6B4F30-2A93-4E9C-A7E8-6B514F8C2A10}
@@ -18,7 +21,7 @@ DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\..\release
-OutputBaseFilename=DeltaForceMaa-Setup-v{#AppVersion}-win64
+OutputBaseFilename=MaaDeltaForce-Setup-v{#AppVersion}-win64
 SetupIconFile=..\..\resource\icon\deltaforce_maa.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 Compression=lzma2/max
@@ -28,7 +31,9 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
 [Languages]
+#if FileExists(CompilerPath + "Languages\ChineseSimplified.isl")
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+#endif
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
@@ -41,11 +46,11 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "user_config.yaml,cloud-sh
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
-Name: "{group}\卸载 {#AppName}"; Filename: "{uninstallexe}"
+Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExeName}"; Description: "启动 {#AppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 function IsWebView2Installed(): Boolean;
@@ -66,8 +71,8 @@ var
 begin
   if (CurStep = ssPostInstall) and (not IsWebView2Installed()) then
   begin
-    if MsgBox('检测到当前系统尚未安装 Microsoft Edge WebView2 运行时（云游戏套壳浏览器依赖该组件）。' + #13#10 +
-              '是否立即打开微软官方页面下载 Evergreen 安装程序？', mbConfirmation, MB_YESNO) = IDYES then
+    if MsgBox('Microsoft Edge WebView2 Runtime is required for the CloudShell browser.' + #13#10 +
+              'Open the official Microsoft download page now?', mbConfirmation, MB_YESNO) = IDYES then
     begin
       ShellExec('open', 'https://go.microsoft.com/fwlink/p/?LinkId=2124703', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
     end;
