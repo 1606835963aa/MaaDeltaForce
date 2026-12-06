@@ -2,6 +2,7 @@ departments:
   tech:
   # 技术中心
     枪:
+      - AN94突击步枪
       - M249轻机枪
       - QJB201轻机枪
       - PKM通用机枪
@@ -22,6 +23,7 @@ departments:
       - MCX LT突击步枪
       - 腾龙突击步枪
       - M14射手步枪
+      - RM277突击步枪
       - AK-12突击步枪
     瞄具:
       # Level 4
@@ -29,6 +31,7 @@ departments:
       - 先进白热成像战斗瞄准镜
       - LPVO多倍率战斗瞄具
       - M157火控光学系统
+      - 灵眼3/7测距狙击瞄准镜
       - 灵眼3/7弹道计算狙击镜
       - 侧置全景红点瞄准镜
       - 侧置XRO快速反应瞄准镜
@@ -122,6 +125,7 @@ departments:
       - 7.62x51mm M61
       - 6.8x51mm AP
       - .338 Lap Mag AP
+      - .300 BLK TTV
     level_5:
       - 45-70 Govt FTX
       - 碳纤维穿甲箭矢

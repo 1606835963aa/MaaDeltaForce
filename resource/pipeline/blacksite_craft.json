@@ -164,10 +164,10 @@
     "BlackSiteScanItemList": {
         "recognition": "OCR",
         "roi": [
-            50,
-            95,
-            330,
-            580
+            115,
+            130,
+            265,
+            538
         ],
         "action": "DoNothing"
     },
@@ -267,7 +267,7 @@
         ],
         "dx": 0,
         "dy": -120,
-        "repeat": 5,
+        "repeat": 4,
         "repeat_delay": 100,
         "post_delay": 500
     },

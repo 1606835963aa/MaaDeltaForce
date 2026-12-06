@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.request
 from datetime import datetime, timedelta
@@ -314,6 +315,30 @@ class BlackSiteCraftOrchestrator(CustomAction):
         print(f"[MaaCraft] {target} 当前按钮状态无法直接生产 ({btn_text!r})，跳过")
         return False
 
+    _LIST_OVERLAY_NOISE_KEYWORDS = (
+        "菜单栏",
+        "shift+tab",
+        "shift",
+        "快速唤起",
+        "已解锁",
+        "未解锁",
+    )
+
+    @classmethod
+    def _is_list_overlay_noise(cls, text: str, bx: int, by: int) -> bool:
+        """过滤制造列表左侧图标角标与 START 云游戏顶部悬浮提示（如「菜单栏在这里 / Shift+Tab / 8ms」）。"""
+        if bx < 115 or by < 130:
+            return True
+        cleaned = normalize_ocr_text(text)
+        if len(cleaned) < 2:
+            return True
+        lower = cleaned.lower()
+        if any(kw in lower for kw in cls._LIST_OVERLAY_NOISE_KEYWORDS):
+            return True
+        if re.fullmatch(r"\d+\s*ms", lower) or re.fullmatch(r"\d+", lower):
+            return True
+        return False
+
     def _craft_in_list(
         self,
         context: Context,
@@ -328,8 +353,11 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
         self._hover(context, 220, 360)
         last_page_signature = ""
+        stagnant_count = 0
+        first_seen_item = ""
+        last_seen_item = ""
 
-        for page_idx in range(40):
+        for page_idx in range(55):
             if context.tasker.stopping:
                 return False
 
@@ -350,13 +378,20 @@ class BlackSiteCraftOrchestrator(CustomAction):
                             bx, by, bw, bh = int(box[0]), int(box[1]), int(box[2]), int(box[3])
                         else:
                             bx, by, bw, bh = int(box.x), int(box.y), int(box.w), int(box.h)
+                        if self._is_list_overlay_noise(text, bx, by):
+                            continue
                         ocr_entries.append((by, text, (bx, by, bw, bh)))
                 ocr_entries.sort(key=lambda item: item[0])
 
             if not ocr_entries:
                 print(f"[MaaCraft] {dep} 第 {page_idx + 1} 页未识别到列表文本，尝试下滚")
+                self._hover(context, 220, 360)
                 self._scroll_down(context)
                 continue
+
+            if not first_seen_item:
+                first_seen_item = ocr_entries[0][1]
+            last_seen_item = ocr_entries[-1][1]
 
             for _, text, (bx, by, bw, bh) in ocr_entries:
                 matched, score = best_match_item(text, reference)
@@ -377,17 +412,29 @@ class BlackSiteCraftOrchestrator(CustomAction):
                     self._ensure_back_on_craft_page(context)
                     return ok
 
-            # 用本页前 3 条名称拼接检测是否触底，避免单条截断噪声误判
-            page_sig = "|".join(t[1] for t in ocr_entries[:3])
+            # 使用整页全部有效物品名作为签名，并要求连续 2 次无变化（第 1 次重校准悬停补滚）才判触底，
+            # 彻底避免云游戏悬浮提示干扰或偶发丢滚轮导致提前误判触底。
+            page_sig = "|".join(t[1] for t in ocr_entries)
             if last_page_signature and fuzz.ratio(last_page_signature, page_sig) >= 92:
-                print(f"[MaaCraft] 未找到 {dep}/{target}（已到列表底部）")
-                self._ensure_back_on_craft_page(context)
-                return False
+                stagnant_count += 1
+                if stagnant_count >= 2:
+                    print(
+                        f"[MaaCraft] 未找到 {dep}/{target}（已到列表底部，"
+                        f"共扫描 {page_idx + 1} 页，首项={first_seen_item!r}，末项={last_seen_item!r}）"
+                    )
+                    self._ensure_back_on_craft_page(context)
+                    return False
+                self._hover(context, 220, 360)
+                self._scroll_down(context)
+                continue
 
+            stagnant_count = 0
             last_page_signature = page_sig
             self._scroll_down(context)
 
-        print(f"[MaaCraft] {dep}/{target} 超过最大滚动页数，返回主页面")
+        print(
+            f"[MaaCraft] {dep}/{target} 超过最大滚动页数（首项={first_seen_item!r}，末项={last_seen_item!r}），返回主页面"
+        )
         self._ensure_back_on_craft_page(context)
         return False
 
@@ -688,7 +735,9 @@ class BlackSiteCraftOrchestrator(CustomAction):
         except Exception:
             pass
 
-    def _run_one_cycle(self, context: Context, params: dict[str, Any], cycle_idx: int) -> tuple[list[int], set[str]]:
+    def _run_one_cycle(
+        self, context: Context, params: dict[str, Any], cycle_idx: int
+    ) -> tuple[list[int], set[str], set[str]]:
         dry_run = bool(params.get("dry_run", False))
         use_profit_plan = bool(params.get("use_profit_plan", False))
         refresh_profit = bool(params.get("refresh_profit", True)) if cycle_idx == 0 else True
@@ -713,7 +762,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
         if not self._is_on_craft_page(context, img):
             if dry_run:
                 print("[MaaCraft] 当前不在特勤处制造主页面（dry_run 模式不自动跳转）")
-                return [], set()
+                return [], set(), set()
             print("[MaaCraft] 当前不在特勤处制造主页面，尝试自动进入...")
             context.run_task("EnterBlackSiteEntry")
             img = self._grab_image(context)
@@ -740,9 +789,10 @@ class BlackSiteCraftOrchestrator(CustomAction):
             print(f"  - {label}({dep:<7}): {desc:<18} | {raw} | 目标={plan_desc}")
 
         if dry_run:
-            return [s for s, _ in status.values() if s >= 0], set()
+            return [s for s, _ in status.values() if s >= 0], set(), set()
 
         stash_full_deps: set[str] = set()
+        failed_deps: set[str] = set()
         for dep in DEPARTMENTS:
             if context.tasker.stopping:
                 break
@@ -766,6 +816,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
                     continue
 
             if state == -2 and candidates_map[dep]:
+                crafted_ok = False
                 for rank, (category, target, meta) in enumerate(candidates_map[dep], start=1):
                     if context.tasker.stopping:
                         break
@@ -783,8 +834,11 @@ class BlackSiteCraftOrchestrator(CustomAction):
                         consume_config=consume_config,
                     )
                     if ok:
+                        crafted_ok = True
                         break
                     print(f"[MaaCraft] 候选 #{rank} ({target}) 未成功，自动顺延下一候选...")
+                if not crafted_ok:
+                    failed_deps.add(dep)
 
         final_img = self._ensure_back_on_craft_page(context)
         final_status = self._scan_all_departments(context, final_img)
@@ -798,9 +852,12 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 print(f"  - {label}({dep:<7}): 已完成（仓库满跳过，等待人工清仓）")
                 continue
             if state == -2:
-                if candidates_map[dep]:
-                    remain_times.append(0)
-                print(f"  - {label}({dep:<7}): 空闲中")
+                if dep in failed_deps:
+                    print(f"  - {label}({dep:<7}): 空闲中（本轮候选均未成功，已跳过立即重试）")
+                else:
+                    if candidates_map[dep]:
+                        remain_times.append(0)
+                    print(f"  - {label}({dep:<7}): 空闲中")
             elif state == -1:
                 remain_times.append(0)
                 print(f"  - {label}({dep:<7}): 已完成")
@@ -811,7 +868,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
                     f"  - {label}({dep:<7}): 剩余 "
                     f"{state // 3600}:{(state % 3600) // 60:02d}:{state % 60:02d}"
                 )
-        return remain_times, stash_full_deps
+        return remain_times, stash_full_deps, failed_deps
 
     def _sleep_with_keepalive(self, context: Context, total_sec: int, interval: int) -> None:
         wake_at = datetime.now() + timedelta(seconds=total_sec)
@@ -887,7 +944,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
         cycle_idx = 0
         while not context.tasker.stopping:
-            remain_times, stash_full_deps = self._run_one_cycle(context, params, cycle_idx)
+            remain_times, stash_full_deps, failed_deps = self._run_one_cycle(context, params, cycle_idx)
             cycle_idx += 1
             if not loop or dry_run:
                 return CustomAction.RunResult(success=True)
@@ -915,6 +972,10 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 wait_sec = min(remain_times) + 30
             elif stash_full_deps:
                 print(f"[MaaCraft] 所有可操作部门均因仓库满暂停，将在 {stash_full_retry // 60} 分钟后复检")
+                wait_sec = stash_full_retry
+            elif failed_deps:
+                names = "、".join(DEPARTMENT_LABELS[d] for d in DEPARTMENTS if d in failed_deps)
+                print(f"[MaaCraft] {names} 本轮候选均未成功，将在 {stash_full_retry // 60} 分钟后重试（避免无限滚动）")
                 wait_sec = stash_full_retry
             else:
                 wait_sec = 60
