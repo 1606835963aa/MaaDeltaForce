@@ -1,0 +1,26 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+
+# IDE
+.vscode/
+.idea/
+
+# Runtime artifacts & caches
+debug/
+captures/
+cloud-shell/cache/
+cloud-shell/debug/
+config/gui_settings.json
+config/stash_alert.json
+config/profit_plan.json
+
+# Release & build outputs
+release/
+tools/build_cache/
+
+# Local reference clones
+MaaFramework/
