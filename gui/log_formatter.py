@@ -68,6 +68,10 @@ def format_log_entry(raw_line: str) -> LogEntry:
         return LogEntry(ts, "warning", f"■ 任务已结束：{label}", text)
 
     # 3. 窗口与外壳连接
+    if "休眠结束，正在自动唤醒云游戏外壳" in text:
+        return LogEntry(ts, "phase", "休眠结束，正在自动唤醒云游戏窗口并准备下一轮收菜...", text)
+    if "检测到云游戏外壳失联" in text:
+        return LogEntry(ts, "warning", "检测到云游戏窗口已关闭或失联，正在自动重新拉起并重连...", text)
     if "已匹配云游戏外壳窗口" in text or text.startswith("[CDP] 已连接"):
         return LogEntry(ts, "info", "已连接云游戏窗口", text)
     if "已匹配本地游戏窗口" in text:
@@ -76,6 +80,15 @@ def format_log_entry(raw_line: str) -> LogEntry:
         return LogEntry(ts, "info", "未检测到云游戏窗口，正在自动启动（720p）...", text)
     if "云游戏外壳已启动，等待页面加载" in text:
         return LogEntry(ts, "info", "云游戏窗口已打开，正在加载页面...", text)
+    if "缺失核心组件 MaaToolkit.dll" in text or "加载底层核心组件失败" in text:
+        return LogEntry(ts, "error", _RE_STRIP_PREFIX.sub("", text).strip(), text)
+    if "WinError 1114" in text or "Could not find module" in text or "DLL load failed" in text:
+        return LogEntry(
+            ts,
+            "error",
+            "底层运行库加载失败：请安装 Microsoft VC++ 2015-2022 (x64) 运行库或检查杀毒软件是否误删 MaaToolkit.dll",
+            text,
+        )
     if "未找到目标窗口" in text:
         return LogEntry(ts, "error", "未检测到运行中的云游戏窗口，请先点击「启动云游戏外壳」", text)
     if "[CDP] 连接失败" in text or "控制器连接失败" in text:
@@ -143,6 +156,13 @@ def format_log_entry(raw_line: str) -> LogEntry:
     # 7. 省时长休眠与保活
     m = _RE_SLEEP_EXIT.search(text)
     if m:
+        if "关闭外壳" in text:
+            return LogEntry(
+                ts,
+                "success",
+                f"已退出云游戏并关闭外壳省资源，将在 {m.group(2)} 自动唤醒收菜（休眠 {m.group(1)}）",
+                text,
+            )
         return LogEntry(ts, "success", f"已退出云游戏省时长，将在 {m.group(2)} 自动重连收菜（休眠 {m.group(1)}）", text)
     m = _RE_SLEEP_KEEP.search(text)
     if m:
@@ -152,6 +172,10 @@ def format_log_entry(raw_line: str) -> LogEntry:
     cleaned = _RE_STRIP_PREFIX.sub("", text).strip()
     if "已刷新实时截图:" in cleaned:
         return LogEntry(ts, "info", "已更新实时画面预览", text)
+
+    if "[账号安全验证告警]" in text or "因触发账号安全验证" in text:
+        cleaned_sec = _RE_STRIP_PREFIX.sub("", text).strip()
+        return LogEntry(ts, "error", cleaned_sec, text)
 
     level = "info"
     if "⚠️" in cleaned or "满仓" in cleaned or "跳过" in cleaned or "暂未" in cleaned:

@@ -6,8 +6,9 @@
         "next": [
             "BlackSiteCraftPageReady",
             "[JumpBack]PopupDismissEscMenu",
-            "[JumpBack]PopupDismissEventContinue",
+            "[JumpBack]PopupDismissObservationNotice",
             "[JumpBack]ReadyRoomPressTab",
+            "[JumpBack]PopupDismissEventContinue",
             "[JumpBack]ModeSelectConfirmEnterHazard",
             "[JumpBack]ModeSelectEnterHazard",
             "[JumpBack]ModeSelectFocusHazardCard",
@@ -16,6 +17,8 @@
             "[JumpBack]GamePreloadingWait",
             "[JumpBack]BlackSiteClickUpgradeCraftTab",
             "[JumpBack]BlackSiteClickTopTab",
+            "[JumpBack]CloudDismissExitSummaryClickClose",
+            "[JumpBack]CloudDismissExitSummaryModal",
             "[JumpBack]CloudStartClickLaunch",
             "[JumpBack]CloudStartClickReconnect",
             "[JumpBack]CloudStartWaitQueue",
@@ -124,6 +127,17 @@
             85,
             320,
             60
+        ],
+        "action": "DoNothing"
+    },
+    "BlackSiteDetectSecurityVerify": {
+        "recognition": "OCR",
+        "expected": "G\\.T\\.I\\.|SECURITY|安全验证|请回到游戏内再次尝试",
+        "roi": [
+            300,
+            160,
+            680,
+            380
         ],
         "action": "DoNothing"
     },

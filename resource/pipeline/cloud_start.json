@@ -7,13 +7,16 @@
         "next": [
             "BlackSiteCraftPageReady",
             "CloudGameLobbyReady",
-            "[JumpBack]PopupDismissEventContinue",
+            "[JumpBack]PopupDismissObservationNotice",
             "[JumpBack]ReadyRoomPressTab",
+            "[JumpBack]PopupDismissEventContinue",
             "[JumpBack]ModeSelectConfirmEnterHazard",
             "[JumpBack]ModeSelectEnterHazard",
             "[JumpBack]ModeSelectFocusHazardCard",
             "[JumpBack]ModeSelectSwitchToPermanentTab",
             "[JumpBack]LauncherClickLaunch",
+            "[JumpBack]CloudDismissExitSummaryClickClose",
+            "[JumpBack]CloudDismissExitSummaryModal",
             "[JumpBack]CloudStartClickLaunch",
             "[JumpBack]CloudStartClickReconnect",
             "[JumpBack]CloudStartWaitQueue",
@@ -158,12 +161,58 @@
         "timeout": 60000,
         "rate_limit": 800,
         "next": [
+            "CloudExitSummaryModal",
             "CloudExitAlreadyExited",
             "[JumpBack]CloudExitConfirmModal",
             "[JumpBack]CloudExitSidebarClickExit",
             "[JumpBack]CloudExitSidebarScrollDown",
             "[JumpBack]CloudExitOpenSidebar"
         ]
+    },
+    "CloudExitSummaryModal": {
+        "recognition": "OCR",
+        "expected": "意犹未尽|本次体验|再开一把|完成游戏",
+        "roi": [
+            0,
+            60,
+            1150,
+            460
+        ],
+        "action": "DoNothing"
+    },
+    "CloudExitSummaryCloseBtn": {
+        "recognition": "OCR",
+        "expected": "^[×xX✕✖]$",
+        "roi": [
+            200,
+            0,
+            950,
+            200
+        ],
+        "action": "DoNothing"
+    },
+    "CloudDismissExitSummaryClickClose": {
+        "recognition": "And",
+        "all_of": [
+            "CloudExitSummaryModal",
+            "CloudExitSummaryCloseBtn"
+        ],
+        "box_index": 1,
+        "action": "Click",
+        "post_delay": 1200
+    },
+    "CloudDismissExitSummaryModal": {
+        "recognition": "OCR",
+        "expected": "意犹未尽|本次体验|再开一把|完成游戏",
+        "roi": [
+            0,
+            60,
+            1150,
+            460
+        ],
+        "action": "ClickKey",
+        "key": 27,
+        "post_delay": 1200
     },
     "CloudExitStartLogo": {
         "recognition": "OCR",
