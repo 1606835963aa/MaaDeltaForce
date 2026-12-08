@@ -1,10 +1,19 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
 import shutil
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+try:
+    import winreg
+except ImportError:
+    winreg = None  # type: ignore[assignment]
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -26,6 +35,63 @@ ENV_PROFILES = {
         "url": "https://start.qq.com/game/special-all/?ADTAG=10000000#/game/600185?pass=1",
     },
 }
+
+
+WEBVIEW2_CLIENT_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+WEBVIEW2_DOWNLOAD_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+
+
+def is_webview2_installed() -> bool:
+    """检测系统是否已安装 Microsoft Edge WebView2 Runtime（便携版启动前兜底校验）。"""
+    if winreg is None:
+        return True
+    checks = (
+        (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{WEBVIEW2_CLIENT_GUID}"),
+        (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\Microsoft\EdgeUpdate\Clients\{WEBVIEW2_CLIENT_GUID}"),
+        (winreg.HKEY_CURRENT_USER, rf"Software\Microsoft\EdgeUpdate\Clients\{WEBVIEW2_CLIENT_GUID}"),
+    )
+    for root, subkey in checks:
+        try:
+            with winreg.OpenKey(root, subkey) as key:
+                pv, _ = winreg.QueryValueEx(key, "pv")
+                if str(pv or "").strip():
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def detect_dead_local_system_proxy(timeout: float = 0.25) -> str:
+    """检测 Windows 系统代理是否指向已停止监听的本机代理端口（如残留的 127.0.0.1:7890），命中时返回代理地址。"""
+    if winreg is None:
+        return ""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as key:
+            enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+            if not int(enabled):
+                return ""
+            server, _ = winreg.QueryValueEx(key, "ProxyServer")
+    except OSError:
+        return ""
+
+    raw = str(server or "").strip()
+    if not raw:
+        return ""
+    # 兼容 "127.0.0.1:7890" 与 "http=127.0.0.1:7890;https=127.0.0.1:7890"
+    m = re.search(r"(?:https?=)?((?:127\.0\.0\.1|localhost)):(\d{2,5})", raw, re.IGNORECASE)
+    if not m:
+        return ""
+    host, port = m.group(1), int(m.group(2))
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return ""  # 代理端口存活，正常工作
+    except ConnectionRefusedError:
+        return f"{host}:{port}"
+    except OSError:
+        return ""
 
 
 def seed_dev_profile_if_needed(dev_dir: Path, prod_dir: Path, fresh: bool = False) -> None:
@@ -110,14 +176,46 @@ def main() -> int:
     parser.add_argument("--wait", action="store_true", help="阻塞等待外壳窗口关闭后再退出")
     args = parser.parse_args()
 
+    if not is_webview2_installed():
+        print(
+            f"[{args.env.upper()}] ❌ 未检测到 Microsoft Edge WebView2 Runtime，云游戏外壳无法运行。"
+            f"请先安装：{WEBVIEW2_DOWNLOAD_URL}"
+        )
+        return 2
+
     cmd = build_command(args)
     print(f"[{args.env.upper()}] 启动命令:", subprocess.list2cmdline(cmd))
 
-    proc = subprocess.Popen(cmd, cwd=str(SHELL_DIR))
+    # 强制为 maaend-cloud.exe 启用 HIGHDPIAWARE，避免 Win10/11 150%+ 系统缩放下出现
+    # 窗口物理尺寸放大而 WebView2 画布停留在左上角 2/3 的大面积黑边错位（FB-20261207-F8AC12F3）
+    shell_env = dict(os.environ)
+    existing_compat = shell_env.get("__COMPAT_LAYER", "").strip()
+    if "HIGHDPIAWARE" not in existing_compat.upper():
+        shell_env["__COMPAT_LAYER"] = f"{existing_compat} HIGHDPIAWARE".strip()
+
+    # 若检测到系统残留死代理（如代理软件退出未关系统代理），自动为 WebView2 传入 --no-proxy-server，
+    # 彻底避免云游戏窗口因代理拒绝连接陷入纯白屏（FB-20261208-056AC29E）
+    dead_proxy = detect_dead_local_system_proxy()
+    if dead_proxy:
+        print(
+            f"[{args.env.upper()}] ⚠️ 检测到本机系统代理 {dead_proxy} 未在监听，"
+            "已自动为云游戏外壳绕过失效代理以防止页面白屏"
+        )
+        extra_args = shell_env.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "").strip()
+        if "--no-proxy-server" not in extra_args:
+            shell_env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"{extra_args} --no-proxy-server".strip()
+
+    proc = subprocess.Popen(cmd, cwd=str(SHELL_DIR), env=shell_env)
     print(f"[{args.env.upper()}] 已启动套壳浏览器 (PID={proc.pid})")
 
     if args.wait:
         return proc.wait()
+    # 短暂观测 0.5s，若外壳进程立刻异常退出则直接返回非零码并提示，避免上层误判成功
+    time.sleep(0.5)
+    rc = proc.poll()
+    if rc is not None and rc != 0:
+        print(f"[{args.env.upper()}] ❌ 云游戏外壳启动后立即异常退出 (exit={rc})，请确认已安装 Microsoft Edge WebView2 Runtime。")
+        return int(rc)
     return 0
 
 

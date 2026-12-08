@@ -210,7 +210,47 @@ def setup_embedded_runtime(stage_dir: Path, embed_zip: Path, index_url: str) -> 
         for dll in pywin32_sys.glob("*.dll"):
             shutil.copy2(dll, runtime_dir / dll.name)
 
+    bundled_vc = bundle_msvc_runtime(runtime_dir)
+    print(f"[Build] 已内置 VC++ x64 运行库 DLL ({len(bundled_vc)} 个): {', '.join(bundled_vc)}")
     return runtime_dir
+
+
+def bundle_msvc_runtime(runtime_dir: Path, *, search_system32: bool = True) -> list[str]:
+    """为嵌入式 runtime 补齐 C++ 运行库 DLL（不覆盖嵌入式 Python 自带的 vcruntime140*.dll）。"""
+    site_packages = runtime_dir / "Lib" / "site-packages"
+    pyside_dir = site_packages / "PySide6"
+    maa_bin_dir = site_packages / "maa" / "bin"
+    search_dirs: list[Path] = []
+    if pyside_dir.is_dir():
+        search_dirs.append(pyside_dir)
+    if search_system32:
+        sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+        if sys32.is_dir():
+            search_dirs.append(sys32)
+
+    vc_dll_names = (
+        "msvcp140.dll",
+        "msvcp140_1.dll",
+        "msvcp140_2.dll",
+        "msvcp140_atomic_wait.dll",
+        "msvcp140_codecvt_ids.dll",
+        "concrt140.dll",
+    )
+    bundled: list[str] = []
+    for dll_name in vc_dll_names:
+        src_dll = next((d / dll_name for d in search_dirs if (d / dll_name).is_file()), None)
+        if src_dll is None:
+            continue
+        dst_runtime = runtime_dir / dll_name
+        if not dst_runtime.is_file():
+            shutil.copy2(src_dll, dst_runtime)
+        if maa_bin_dir.is_dir() and not (maa_bin_dir / dll_name).is_file():
+            shutil.copy2(src_dll, maa_bin_dir / dll_name)
+        bundled.append(dll_name)
+
+    if not (runtime_dir / "msvcp140.dll").is_file():
+        raise FileNotFoundError(f"发布构建缺少必需的 msvcp140.dll（已搜索: {[str(d) for d in search_dirs]}）")
+    return bundled
 
 
 def prune_runtime(runtime_dir: Path) -> None:
@@ -239,12 +279,6 @@ def prune_runtime(runtime_dir: Path) -> None:
         shutil.rmtree(cache_dir, ignore_errors=True)
     for pyi in list(site_packages.rglob("*.pyi")):
         pyi.unlink(missing_ok=True)
-
-    # 清理 opencv 体积较大的非必需数据与 ffmpeg（如果存在）
-    cv2_dir = site_packages / "cv2"
-    if cv2_dir.is_dir():
-        for ff in cv2_dir.glob("opencv_videoio_ffmpeg*.dll"):
-            ff.unlink(missing_ok=True)
 
     after = _dir_size(runtime_dir)
     print(f"[Build] 运行时瘦身完成: {_human_size(before)} -> {_human_size(after)} (减少 {_human_size(before - after)})")

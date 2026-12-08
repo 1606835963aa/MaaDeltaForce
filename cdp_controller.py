@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import time
 import urllib.request
 from typing import Any
 
-import cv2
 import numpy as np
 import websocket
+from PIL import Image
 from maa.controller import CustomController
 
 
@@ -168,10 +169,12 @@ class CdpCloudController(CustomController):
         self._refresh_viewport_metrics()
         res = self._send_cdp("Page.captureScreenshot", {"format": "png"})
         data = base64.b64decode(res["data"])
-        arr = np.frombuffer(data, dtype=np.uint8)
-        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is None:
-            raise RuntimeError("CDP 截图 PNG 解码失败")
+        try:
+            with Image.open(io.BytesIO(data)) as pil_img:
+                rgb = np.asarray(pil_img.convert("RGB"), dtype=np.uint8)
+            img = np.ascontiguousarray(rgb[:, :, ::-1])
+        except Exception as exc:
+            raise RuntimeError(f"CDP 截图 PNG 解码失败: {exc}") from exc
         self._raw_h, self._raw_w = img.shape[:2]
         return img
 

@@ -65,6 +65,15 @@ begin
     Result := False;
 end;
 
+function IsVcRedistX64Installed(): Boolean;
+var
+  Installed: Cardinal;
+begin
+  Result :=
+    RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', Installed) and
+    (Installed = 1);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ErrorCode: Integer;
@@ -75,6 +84,14 @@ begin
               'Open the official Microsoft download page now?', mbConfirmation, MB_YESNO) = IDYES then
     begin
       ShellExec('open', 'https://go.microsoft.com/fwlink/p/?LinkId=2124703', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+    end;
+  end;
+  if (CurStep = ssPostInstall) and (not IsVcRedistX64Installed()) then
+  begin
+    if MsgBox('Microsoft Visual C++ 2015-2022 Redistributable (x64) was not detected.' + #13#10 +
+              'Installing it avoids MaaToolkit.dll loading errors. Download from Microsoft now?', mbConfirmation, MB_YESNO) = IDYES then
+    begin
+      ShellExec('open', 'https://aka.ms/vs/17/release/vc_redist.x64.exe', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
     end;
   end;
 end;
