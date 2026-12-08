@@ -75,9 +75,8 @@ def run_portable_smoke(portable_dir: Path) -> int:
     assert (root / "config" / "release_mode.json").is_file(), "Missing config/release_mode.json"
     assert not (root / "cloud-shell" / "cache").exists(), "Unexpected cloud-shell/cache in release"
 
-    import cv2  # noqa: F401
+    from PIL import Image  # noqa: F401
     import numpy  # noqa: F401
-    import qfluentwidgets  # noqa: F401
     import rapidfuzz  # noqa: F401
     import websocket  # noqa: F401
     import win32gui  # noqa: F401
@@ -85,14 +84,16 @@ def run_portable_smoke(portable_dir: Path) -> int:
     from maa.resource import Resource
     from maa.toolkit import Toolkit
 
+    # 先于 Qt 加载 MaaFramework 原生 DLL，避免 PySide6 预加载自带 C++ 运行库掩盖 runner 独立运行缺依赖问题
+    Toolkit.init_option(str(root))
+    res = Resource()
+    assert res.post_bundle(str(root / "resource")).wait().succeeded, "Failed to load resource bundle"
+
+    import qfluentwidgets  # noqa: F401
     from gui.state import load_release_info
 
     is_rel, ver = load_release_info()
     assert is_rel is True, f"Expected release mode=True, got {is_rel}"
-
-    Toolkit.init_option(str(root))
-    res = Resource()
-    assert res.post_bundle(str(root / "resource")).wait().succeeded, "Failed to load resource bundle"
     print(f"[PortableSmoke] OK: nodes={len(res.node_list)}, release_ver={ver}")
     return 0
 
