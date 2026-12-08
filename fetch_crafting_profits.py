@@ -247,7 +247,7 @@ def decode_snapshot_payload(raw_bytes: bytes, wire_key: str) -> dict[str, Any]:
 
 
 def fetch_snapshot(url: str = SNAPSHOT_URL, timeout: float = 15.0) -> dict[str, Any]:
-    """拉取并解析 moligod.com 特勤处制造收益完整快照。"""
+    """拉取并解析 moligod.com 特勤处制造收益完整快照（优先直连绕过残留死代理，失败再回退系统代理）。"""
     req = urllib.request.Request(
         url,
         headers={
@@ -256,25 +256,33 @@ def fetch_snapshot(url: str = SNAPSHOT_URL, timeout: float = 15.0) -> dict[str, 
             "Referer": "https://moligod.com/crafting",
         },
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            wire_key = resp.headers.get("x-special-ops-key") or ""
-            if not wire_key:
-                raise RuntimeError("响应缺少 x-special-ops-key 请求头，接口格式可能已变化。")
-            raw = resp.read()
-            payload = decode_snapshot_payload(raw, wire_key)
-            payload["_meta"] = {
-                "source_url": url,
-                "fetched_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
-                "wire": resp.headers.get("x-special-ops-wire"),
-                "ttl": resp.headers.get("x-special-ops-ttl"),
-                "generated_at_header": resp.headers.get("x-special-ops-generated-at"),
-            }
-            return payload
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"HTTP 请求失败: {exc.code} {exc.reason} ({url})") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"网络连接失败: {exc.reason} ({url})") from exc
+    direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    default_opener = urllib.request.build_opener()
+    last_url_err: urllib.error.URLError | None = None
+
+    for opener in (direct_opener, default_opener):
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                wire_key = resp.headers.get("x-special-ops-key") or ""
+                if not wire_key:
+                    raise RuntimeError("响应缺少 x-special-ops-key 请求头，接口格式可能已变化。")
+                raw = resp.read()
+                payload = decode_snapshot_payload(raw, wire_key)
+                payload["_meta"] = {
+                    "source_url": url,
+                    "fetched_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+                    "wire": resp.headers.get("x-special-ops-wire"),
+                    "ttl": resp.headers.get("x-special-ops-ttl"),
+                    "generated_at_header": resp.headers.get("x-special-ops-generated-at"),
+                }
+                return payload
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"HTTP 请求失败: {exc.code} {exc.reason} ({url})") from exc
+        except urllib.error.URLError as exc:
+            last_url_err = exc
+            continue
+
+    raise RuntimeError(f"网络连接失败: {last_url_err.reason if last_url_err else '未知错误'} ({url})") from last_url_err
 
 
 def format_duration(seconds: Any) -> str:

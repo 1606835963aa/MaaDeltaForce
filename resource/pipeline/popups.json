@@ -14,7 +14,7 @@
         "recognition": "TemplateMatch",
         "template": "common/space_keycap.png",
         "method": 5,
-        "threshold": 0.64,
+        "threshold": 0.8,
         "roi": [
             612,
             677,
@@ -103,5 +103,37 @@
         "action": "ClickKey",
         "key": 27,
         "post_delay": 900
+    },
+    "PopupObservationNoticeText": {
+        "recognition": "OCR",
+        "expected": "观察期|安全风险|限制将自动解除",
+        "roi": [
+            250,
+            160,
+            780,
+            320
+        ],
+        "action": "DoNothing"
+    },
+    "PopupObservationConfirmBtn": {
+        "recognition": "OCR",
+        "expected": "确定|确认|知道了",
+        "roi": [
+            400,
+            380,
+            480,
+            220
+        ],
+        "action": "DoNothing"
+    },
+    "PopupDismissObservationNotice": {
+        "recognition": "And",
+        "all_of": [
+            "PopupObservationNoticeText",
+            "PopupObservationConfirmBtn"
+        ],
+        "box_index": 1,
+        "action": "Click",
+        "post_delay": 1200
     }
 }

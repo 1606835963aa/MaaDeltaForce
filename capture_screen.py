@@ -6,7 +6,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-import cv2
+from PIL import Image
 from maa.controller import (
     MaaWin32InputMethodEnum,
     MaaWin32ScreencapMethodEnum,
@@ -83,8 +83,10 @@ def main() -> int:
     archive_path = captures_dir / f"{args.tag}_{ts}.png"
     latest_path = captures_dir / "latest.png"
 
-    cv2.imwrite(str(archive_path), img_720)
-    cv2.imwrite(str(latest_path), img_720)
+    # MaaFramework screencap 为 BGR 通道顺序，保存前转为 RGB 交给 Pillow 写盘
+    rgb_img = Image.fromarray(img_720[:, :, ::-1], mode="RGB")
+    rgb_img.save(str(archive_path), format="PNG")
+    rgb_img.save(str(latest_path), format="PNG")
     print(f"[Capture][{args.env.upper()}] 截图成功 ({img_720.shape[1]}x{img_720.shape[0]}): {archive_path}")
     print(f"[Capture][{args.env.upper()}] 已更新 latest: {latest_path}")
 

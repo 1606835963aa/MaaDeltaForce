@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
+import traceback
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import cv2
 import numpy as np
 from maa.context import Context
 from maa.custom_action import CustomAction
@@ -38,6 +39,10 @@ from agent.profit_service import (
 )
 
 
+class SecurityVerifyRequiredError(RuntimeError):
+    """交易处购买触发账号安全验证（如 G.T.I. SECURITY 扫码解锁），需立即中止本轮避免加重风控。"""
+
+
 class BlackSiteFetchProfitsAction(CustomAction):
     """
     MaaFramework CustomAction：联机从 moligod.com 拉取实时特勤处制造快照，
@@ -48,7 +53,9 @@ class BlackSiteFetchProfitsAction(CustomAction):
         params: dict[str, Any] = {}
         if argv.custom_action_param:
             try:
-                params = json.loads(argv.custom_action_param)
+                loaded = json.loads(argv.custom_action_param)
+                if isinstance(loaded, dict):
+                    params = loaded
             except Exception:
                 params = {}
 
@@ -94,6 +101,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
         super().__init__()
         self.static_cfg = load_static_config()
         self.coords = get_720p_coords(self.static_cfg)
+        self.last_sleep_request: dict[str, Any] | None = None
 
     # ---------- MaaFramework 原子操作封装（全 720p 坐标） ----------
 
@@ -104,7 +112,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
         return img
 
     def _click(self, context: Context, x: int, y: int, post_delay_ms: int = 250) -> None:
-        context.run_action(
+        result = context.run_action(
             "BlackSiteClickAt",
             pipeline_override={
                 "BlackSiteClickAt": {
@@ -113,6 +121,8 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 }
             },
         )
+        if not result or not result.success:
+            raise RuntimeError(f"点击失败: ({x}, {y})")
 
     def _hover(self, context: Context, x: int, y: int) -> None:
         context.run_action(
@@ -290,7 +300,23 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
                 # 买完后复检详情页按钮状态
                 img = self._grab_image(context)
-                # 如果补齐弹窗依然开着（比如涨价/部分缺货），继续尝试或退出
+
+                # 优先检测交易冻结 / G.T.I. SECURITY 扫码安全验证弹窗，命中后立即熔断避免继续撞风控
+                sec_hint = self._check_security_verify(context, img)
+                if sec_hint:
+                    raise SecurityVerifyRequiredError(sec_hint)
+
+                # 处理交易行价格波动导致的购买失败确认弹窗（点掉后继续下一轮补齐重试）
+                dismissed_confirm = self._dismiss_popup_confirm(context, img)
+                if dismissed_confirm:
+                    print("[MaaCraft] 检测到价格波动/购买确认弹窗，已自动点击确认并重试一键补齐...")
+                    time.sleep(0.6)
+                    img = self._grab_image(context)
+                    sec_hint = self._check_security_verify(context, img)
+                    if sec_hint:
+                        raise SecurityVerifyRequiredError(sec_hint)
+
+                # 如果补齐弹窗依然开着（比如涨价/部分缺货），关闭后再复检按钮
                 still_modal = context.run_recognition("BlackSiteBuyModalTitle", img)
                 if still_modal and still_modal.hit:
                     print("[MaaCraft] 一键补齐弹窗未关闭（可能缺货/价格波动），按 Esc 关闭")
@@ -299,6 +325,11 @@ class BlackSiteCraftOrchestrator(CustomAction):
                     img = self._grab_image(context)
 
                 btn_text, btn_center, hint_text = self._read_action_button_and_hint(context, img)
+                if dismissed_confirm and not btn_text:
+                    # 刚关闭价格波动弹窗后按钮可能仍在淡入过渡，补抓一帧再判断
+                    time.sleep(0.6)
+                    img = self._grab_image(context)
+                    btn_text, btn_center, hint_text = self._read_action_button_and_hint(context, img)
                 click_xy = btn_center or (1120, 633)
                 if "生产" in btn_text or "制造" in btn_text:
                     break
@@ -308,6 +339,15 @@ class BlackSiteCraftOrchestrator(CustomAction):
         if "生产" in btn_text or "制造" in btn_text:
             print(f"[MaaCraft] 材料已齐，点击 {btn_text!r} ({click_xy}) 开始制造 {target}")
             self._click(context, click_xy[0], click_xy[1], post_delay_ms=2500)
+            # 回特勤处主界面复核该制造台确实已进入倒计时，确认开造成功后再扣减静态队列
+            dash_img = self._ensure_back_on_craft_page(context)
+            if not self._is_on_craft_page(context, dash_img):
+                raise RuntimeError(f"{target} 点击生产后无法确认制造台状态")
+            state, raw = self._scan_department_status(context, dash_img, dep)
+            if state < 0:
+                print(f"[MaaCraft] {target} 点击生产后未检测到制造倒计时 ({raw})，保留队列")
+                return False
+            self._last_confirmed_craft = (dep, state, raw, time.time())
             if consume_config:
                 consume_queue_item(dep)
             return True
@@ -498,6 +538,70 @@ class BlackSiteCraftOrchestrator(CustomAction):
             return normalize_ocr_text(getattr(reco.best_result, "text", "仓库空间不足"))
         return None
 
+    def _check_security_verify(self, context: Context, image: np.ndarray) -> str | None:
+        reco = context.run_recognition("BlackSiteDetectSecurityVerify", image)
+        if reco and reco.hit and reco.best_result is not None:
+            return normalize_ocr_text(getattr(reco.best_result, "text", "安全验证"))
+        return None
+
+    def _dismiss_popup_confirm(self, context: Context, image: np.ndarray) -> bool:
+        """安全点击识别到的通用确认/确定弹窗，先排查安全验证，再显式传入识别 box 并校验点击结果。"""
+        sec_hint = self._check_security_verify(context, image)
+        if sec_hint:
+            raise SecurityVerifyRequiredError(sec_hint)
+        confirm = context.run_recognition("BlackSiteDismissPopupConfirm", image)
+        if not (confirm and confirm.hit):
+            return False
+        box = getattr(confirm, "box", None)
+        if box is None and confirm.best_result is not None:
+            box = getattr(confirm.best_result, "box", None)
+        if box is None:
+            return False
+        result = context.run_action("BlackSiteDismissPopupConfirm", box=box)
+        if not result or not result.success:
+            raise RuntimeError("提示弹窗确认按钮点击失败")
+        return True
+
+    def _notify_security_verify(self, reason: str, webhook_url: str = "") -> None:
+        msg = (
+            f"[账号安全验证告警] 交易处购买触发安全验证（{reason}），"
+            "已立即中止本轮购买避免加重风控，请打开云游戏窗口扫码解锁后再继续。"
+        )
+        print(f"[MaaCraft] ⚠️ {msg}")
+
+        try:
+            import winsound
+
+            winsound.Beep(1000, 300)
+            time.sleep(0.1)
+            winsound.Beep(750, 350)
+        except Exception:
+            pass
+
+        if webhook_url:
+            try:
+                body = json.dumps(
+                    {
+                        "msg_type": "text",
+                        "msgtype": "text",
+                        "title": "三角洲账号安全验证提醒",
+                        "content": {"text": msg},
+                        "text": {"content": msg},
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                req = urllib.request.Request(
+                    webhook_url,
+                    data=body,
+                    headers={"Content-Type": "application/json; charset=utf-8"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5):
+                    pass
+                print("[MaaCraft] 已发送安全验证 Webhook 告警通知")
+            except Exception as exc:
+                print(f"[MaaCraft] 发送安全验证 Webhook 失败（忽略）: {exc}")
+
     def _is_outside_blacksite(self, context: Context, image: np.ndarray) -> bool:
         """检测是否已误退到大厅/ESC菜单/3D备战界面，避免继续盲按 Esc。"""
         for node in ("PopupDismissEscMenu", "BlackSiteClickTopTab", "ReadyRoomPressTab"):
@@ -512,6 +616,9 @@ class BlackSiteCraftOrchestrator(CustomAction):
             img = self._grab_image(context)
             if self._is_on_craft_page(context, img):
                 return img
+            sec_hint = self._check_security_verify(context, img)
+            if sec_hint:
+                raise SecurityVerifyRequiredError(sec_hint)
             if allow_enter and self._is_outside_blacksite(context, img):
                 print("[MaaCraft] 检测到已不在特勤处内（大厅/ESC菜单），调用 EnterBlackSiteEntry 自动返回...")
                 context.run_task("EnterBlackSiteEntry")
@@ -519,9 +626,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 if self._is_on_craft_page(context, img):
                     return img
                 continue
-            confirm = context.run_recognition("BlackSiteDismissPopupConfirm", img)
-            if confirm and confirm.hit:
-                context.run_action("BlackSiteDismissPopupConfirm")
+            if self._dismiss_popup_confirm(context, img):
                 time.sleep(0.5)
                 continue
             self._press_esc(context)
@@ -535,22 +640,42 @@ class BlackSiteCraftOrchestrator(CustomAction):
         return img
 
     def _enter_department_list(self, context: Context, dep: str, click_pt: list[int]) -> bool:
-        """确保从特勤处主界面点击进入目标制造台列表，防止过渡动画吞点击。"""
+        """确保从特勤处主界面点击进入目标制造台列表，防止后台无悬停点击或瞬时弹窗吞点击。"""
         label = DEPARTMENT_LABELS[dep]
-        for attempt in range(3):
+        max_attempts = 3
+        last_after_img: np.ndarray | None = None
+        for attempt in range(max_attempts):
             if context.tasker.stopping:
                 return False
             dash_img = self._ensure_back_on_craft_page(context)
             if not self._is_on_craft_page(context, dash_img):
                 print(f"[MaaCraft] ⚠️ 无法回到特勤处主界面，放弃进入 {label}")
                 return False
+            # 先发送一次悬停移动指针到目标卡片，避免刚从上一部门按 Esc 返回后 PostMessage 直接点击被吞
+            self._hover(context, click_pt[0], click_pt[1])
             self._click(context, click_pt[0], click_pt[1], post_delay_ms=2000)
             after_img = self._grab_image(context)
+            last_after_img = after_img
             if not self._is_on_craft_page(context, after_img):
                 return True
-            print(f"[MaaCraft] 点击 {label} ({click_pt}) 后仍停留在主界面，重试第 {attempt + 2} 次...")
-            time.sleep(0.5)
-        print(f"[MaaCraft] ⚠️ 多次点击仍未能进入 {label} 列表页")
+            # 若存在未遮挡左上角“技术中心”的局部确认弹窗，尝试先关闭再重试
+            if self._dismiss_popup_confirm(context, after_img):
+                print(f"[MaaCraft] 点击 {label} 后检测到局部弹窗，尝试关闭后重试...")
+                time.sleep(0.5)
+            if attempt + 1 < max_attempts:
+                print(
+                    f"[MaaCraft] 点击 {label} ({click_pt}) 后仍停留在主界面，"
+                    f"重试第 {attempt + 2}/{max_attempts} 次..."
+                )
+                time.sleep(0.5)
+        diag_info = ""
+        if last_after_img is not None:
+            try:
+                _, raw_info = self._scan_department_status(context, last_after_img, dep)
+                diag_info = f"（当前卡片识别={raw_info}）"
+            except Exception:
+                pass
+        print(f"[MaaCraft] ⚠️ 多次点击仍未能进入 {label} 列表页{diag_info}")
         return False
 
     def _notify_stash_full(self, dep: str, reason: str, webhook_url: str = "") -> None:
@@ -699,9 +824,11 @@ class BlackSiteCraftOrchestrator(CustomAction):
         self,
         status: dict[str, tuple[int, str]],
         stash_full_deps: set[str] | None = None,
+        finish_ts_map: dict[str, float] | None = None,
     ) -> None:
-        """将当前 4 个制造台状态与预计完工时间戳落盘到 config/bench_state.json，供 GUI 重启后继续倒计时。"""
+        """将当前 4 个制造台状态与预计完工时间戳原子落盘到 config/bench_state.json，供 GUI 实时同步与重启后继续倒计时。"""
         blocked = stash_full_deps or set()
+        ts_map = finish_ts_map or {}
         now = time.time()
         benches: dict[str, dict[str, Any]] = {}
         for dep in DEPARTMENTS:
@@ -713,15 +840,19 @@ class BlackSiteCraftOrchestrator(CustomAction):
             elif state == -1:
                 benches[dep] = {"status": "completed", "finish_ts": 0.0, "note": "已完成，待领取"}
             else:
+                ft = float(ts_map.get(dep) or 0.0)
+                if ft <= 0.0:
+                    ft = now + int(state)
                 benches[dep] = {
                     "status": "crafting",
-                    "finish_ts": round(now + int(state), 3),
+                    "finish_ts": round(ft, 3),
                     "note": "制造中",
                 }
         try:
             path = PROJECT_ROOT / "config" / "bench_state.json"
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(
+            tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            tmp_path.write_text(
                 json.dumps(
                     {
                         "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -732,6 +863,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 ),
                 encoding="utf-8",
             )
+            os.replace(tmp_path, path)
         except Exception:
             pass
 
@@ -760,9 +892,12 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
         img = self._grab_image(context)
         if not self._is_on_craft_page(context, img):
+            sec_hint = self._check_security_verify(context, img)
+            if sec_hint:
+                self._notify_security_verify(sec_hint, webhook_url=webhook_url)
+                raise SecurityVerifyRequiredError(sec_hint)
             if dry_run:
-                print("[MaaCraft] 当前不在特勤处制造主页面（dry_run 模式不自动跳转）")
-                return [], set(), set()
+                raise RuntimeError("当前不在特勤处制造主页面（dry_run 模式不自动跳转）")
             print("[MaaCraft] 当前不在特勤处制造主页面，尝试自动进入...")
             context.run_task("EnterBlackSiteEntry")
             img = self._grab_image(context)
@@ -770,7 +905,13 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 raise RuntimeError("无法进入特勤处制造主页面，请检查游戏画面")
 
         status = self._scan_all_departments(context, img)
-        self._save_bench_state(status)
+        scan_ts = time.time()
+        live_status: dict[str, tuple[int, str]] = dict(status)
+        live_finish_ts: dict[str, float] = {
+            dep: (scan_ts + int(st) if st >= 0 else 0.0)
+            for dep, (st, _) in status.items()
+        }
+        self._save_bench_state(live_status, finish_ts_map=live_finish_ts)
         mode_tag = "联机每小时最高利润" if (use_profit_plan and not consume_config) else "user_config队列"
         print(f"[MaaCraft] 当前特勤处状态（规划模式: {mode_tag}）：")
         for dep in DEPARTMENTS:
@@ -793,6 +934,7 @@ class BlackSiteCraftOrchestrator(CustomAction):
 
         stash_full_deps: set[str] = set()
         failed_deps: set[str] = set()
+        navigation_failed_deps: set[str] = set()
         for dep in DEPARTMENTS:
             if context.tasker.stopping:
                 break
@@ -811,8 +953,21 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 claimed_ok, _ = self._claim_completed_department(context, dep, click_pt, webhook_url=webhook_url)
                 if claimed_ok:
                     state = -2
+                    live_status[dep] = (-2, "claimed")
+                    live_finish_ts[dep] = 0.0
+                    self._save_bench_state(
+                        live_status,
+                        stash_full_deps=stash_full_deps,
+                        finish_ts_map=live_finish_ts,
+                    )
                 else:
                     stash_full_deps.add(dep)
+                    live_finish_ts[dep] = 0.0
+                    self._save_bench_state(
+                        live_status,
+                        stash_full_deps=stash_full_deps,
+                        finish_ts_map=live_finish_ts,
+                    )
                     continue
 
             if state == -2 and candidates_map[dep]:
@@ -825,22 +980,49 @@ class BlackSiteCraftOrchestrator(CustomAction):
                         f"{target} ({meta})"
                     )
                     if not self._enter_department_list(context, dep, click_pt):
+                        navigation_failed_deps.add(dep)
                         break
-                    ok = self._craft_in_list(
-                        context,
-                        dep,
-                        category,
-                        target,
-                        consume_config=consume_config,
-                    )
+                    self._last_confirmed_craft = None
+                    try:
+                        ok = self._craft_in_list(
+                            context,
+                            dep,
+                            category,
+                            target,
+                            consume_config=consume_config,
+                        )
+                    except SecurityVerifyRequiredError as exc:
+                        self._notify_security_verify(str(exc), webhook_url=webhook_url)
+                        try:
+                            self._press_esc(context)
+                        except Exception:
+                            pass
+                        raise
                     if ok:
                         crafted_ok = True
+                        confirmed = getattr(self, "_last_confirmed_craft", None)
+                        if confirmed and confirmed[0] == dep and confirmed[1] >= 0:
+                            c_state, c_raw, c_ts = confirmed[1], confirmed[2], confirmed[3]
+                            live_status[dep] = (c_state, c_raw)
+                            live_finish_ts[dep] = c_ts + int(c_state)
+                            self._save_bench_state(
+                                live_status,
+                                stash_full_deps=stash_full_deps,
+                                finish_ts_map=live_finish_ts,
+                            )
+                            print(
+                                f"  - {DEPARTMENT_LABELS[dep]}({dep:<7}): "
+                                f"剩余 {c_state // 3600}:{(c_state % 3600) // 60:02d}:{c_state % 60:02d}"
+                                f"（已开工 {target}）"
+                            )
                         break
                     print(f"[MaaCraft] 候选 #{rank} ({target}) 未成功，自动顺延下一候选...")
                 if not crafted_ok:
                     failed_deps.add(dep)
 
         final_img = self._ensure_back_on_craft_page(context)
+        if not self._is_on_craft_page(context, final_img):
+            raise RuntimeError("本轮结束后无法返回特勤处主页面，停止读取制造台状态")
         final_status = self._scan_all_departments(context, final_img)
         self._save_bench_state(final_status, stash_full_deps=stash_full_deps)
         remain_times: list[int] = []
@@ -854,6 +1036,9 @@ class BlackSiteCraftOrchestrator(CustomAction):
             if state == -2:
                 if dep in failed_deps:
                     print(f"  - {label}({dep:<7}): 空闲中（本轮候选均未成功，已跳过立即重试）")
+                    if dep in navigation_failed_deps and getattr(self, "_consecutive_nav_retries", 0) < 2:
+                        # 偶发导航点击漏进列表页时 60 秒内快速补试（最多连续 2 次，避免持续遮挡导致无限空转）
+                        remain_times.append(30)
                 else:
                     if candidates_map[dep]:
                         remain_times.append(0)
@@ -862,12 +1047,17 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 remain_times.append(0)
                 print(f"  - {label}({dep:<7}): 已完成")
             else:
+                failed_deps.discard(dep)
                 self._clear_stash_alert_if_resolved(dep)
                 remain_times.append(state)
                 print(
                     f"  - {label}({dep:<7}): 剩余 "
                     f"{state // 3600}:{(state % 3600) // 60:02d}:{state % 60:02d}"
                 )
+        if navigation_failed_deps:
+            self._consecutive_nav_retries = getattr(self, "_consecutive_nav_retries", 0) + 1
+        else:
+            self._consecutive_nav_retries = 0
         return remain_times, stash_full_deps, failed_deps
 
     def _sleep_with_keepalive(self, context: Context, total_sec: int, interval: int) -> None:
@@ -892,8 +1082,11 @@ class BlackSiteCraftOrchestrator(CustomAction):
                     print(f"[MaaCraft] 保活悬停失败（忽略）: {exc}")
 
     def _is_cloud_exited(self, context: Context, image: np.ndarray) -> bool:
-        reco = context.run_recognition("CloudExitAlreadyExited", image)
-        return bool(reco and reco.hit)
+        for node in ("CloudExitAlreadyExited", "CloudExitSummaryModal"):
+            reco = context.run_recognition(node, image)
+            if reco and reco.hit:
+                return True
+        return False
 
     def _exit_cloud_game_for_wait(self, context: Context) -> bool:
         """在长时间等待前安全退出 START 云游戏（Shift+Tab → 退出游戏 → 确认），返回是否成功退回主页。"""
@@ -928,23 +1121,61 @@ class BlackSiteCraftOrchestrator(CustomAction):
             return bool(user_cfg[key])
         return default
 
-    # ---------- MaaFramework CustomAction 入口 ----------
-
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
+        try:
+            return self._run(context, argv)
+        except Exception as exc:
+            # 防止未捕获异常逃逸到 MaaFramework ctypes 回调边界导致误报成功
+            print(f"[MaaCraft] 任务失败: {exc}")
+            traceback.print_exc()
+            return CustomAction.RunResult(success=False)
+
+    def _run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
         params: dict[str, Any] = {}
         if argv.custom_action_param:
             try:
-                params = json.loads(argv.custom_action_param)
+                loaded = json.loads(argv.custom_action_param)
+                if isinstance(loaded, dict):
+                    params = loaded
             except Exception:
                 params = {}
 
         dry_run = bool(params.get("dry_run", False))
         loop = bool(params.get("loop", False))
         keepalive_interval = int(params.get("keepalive_interval", 180))
+        runner_handles_shell_sleep = bool(params.get("runner_handles_shell_sleep", False))
 
-        cycle_idx = 0
+        self.last_sleep_request = None
+        cycle_idx = int(params.get("cycle_idx", 0))
         while not context.tasker.stopping:
-            remain_times, stash_full_deps, failed_deps = self._run_one_cycle(context, params, cycle_idx)
+            try:
+                remain_times, stash_full_deps, failed_deps = self._run_one_cycle(context, params, cycle_idx)
+            except SecurityVerifyRequiredError as exc:
+                # 账号触发交易安全验证/冻结时绝不继续重连撞墙，若开启了省时长退出则先退游释放时长再安全停止
+                user_cfg = load_user_config()
+                auto_exit_cloud = self._resolve_bool_setting(params, user_cfg, "auto_exit_cloud_on_wait", True)
+                if loop and auto_exit_cloud and not context.tasker.stopping:
+                    print("[MaaCraft] 正在安全退出云游戏以节省时长，等待人工扫码解锁...")
+                    if self._exit_cloud_game_for_wait(context) and runner_handles_shell_sleep:
+                        self.last_sleep_request = {
+                            "action": "close_shell_and_stop",
+                            "reason": str(exc),
+                            "cycle_idx": cycle_idx,
+                        }
+                return CustomAction.RunResult(success=False)
+            except Exception as exc:
+                if context.tasker.stopping:
+                    return CustomAction.RunResult(success=True)
+                err_msg = str(exc)
+                print(f"[MaaCraft] ⚠️ 本轮执行异常: {err_msg}")
+                if runner_handles_shell_sleep and loop and not dry_run:
+                    self.last_sleep_request = {
+                        "action": "rebind_shell_and_retry",
+                        "reason": err_msg,
+                        "cycle_idx": cycle_idx,
+                    }
+                    return CustomAction.RunResult(success=True)
+                return CustomAction.RunResult(success=False)
             cycle_idx += 1
             if not loop or dry_run:
                 return CustomAction.RunResult(success=True)
@@ -987,6 +1218,15 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 )
                 if self._exit_cloud_game_for_wait(context):
                     sleep_sec = max(30, wait_sec - wake_lead)
+                    if runner_handles_shell_sleep:
+                        # 交由 maa_runner 关闭云游戏外壳并休眠，唤醒时再重新拉起干净外壳并重绑控制器
+                        self.last_sleep_request = {
+                            "action": "close_shell_and_sleep",
+                            "sleep_sec": sleep_sec,
+                            "wake_lead": wake_lead,
+                            "cycle_idx": cycle_idx,
+                        }
+                        return CustomAction.RunResult(success=True)
                     self._sleep_while_exited(context, sleep_sec, wake_lead)
                     continue
                 print("[MaaCraft] 未确认退回 START 主页，回退为在线保活等待")

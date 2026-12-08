@@ -107,6 +107,18 @@ class BenchCard(CardWidget):
                 badge_stylesheet("rgba(16, 185, 129, 0.16)", "#34D399", "rgba(16, 185, 129, 0.35)")
             )
             self.timer_lbl.setText(format_seconds(state.remaining_sec))
+        elif state.status == "claiming":
+            self.badge_lbl.setText("领取中")
+            self.badge_lbl.setStyleSheet(
+                badge_stylesheet("rgba(245, 158, 11, 0.22)", "#FBBF24", "rgba(245, 158, 11, 0.50)")
+            )
+            self.timer_lbl.setText("CLAIM…")
+        elif state.status == "starting":
+            self.badge_lbl.setText("开造中")
+            self.badge_lbl.setStyleSheet(
+                badge_stylesheet("rgba(139, 92, 246, 0.20)", "#A78BFA", "rgba(139, 92, 246, 0.45)")
+            )
+            self.timer_lbl.setText("CRAFT…")
         elif state.status == "idle":
             self.badge_lbl.setText("空闲中")
             self.badge_lbl.setStyleSheet(

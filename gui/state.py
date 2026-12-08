@@ -38,12 +38,21 @@ from agent.profit_service import (
 )
 from agent.updater import UpdateInfo, check_for_updates, get_current_version
 from gui.log_formatter import LogEntry, format_log_entry
+from launch_cloud_shell import (
+    WEBVIEW2_DOWNLOAD_URL,
+    detect_dead_local_system_proxy,
+    is_webview2_installed,
+)
 
 
 GUI_SETTINGS_PATH = PROJECT_ROOT / "config" / "gui_settings.json"
 STASH_ALERT_PATH = PROJECT_ROOT / "config" / "stash_alert.json"
 BENCH_STATE_PATH = PROJECT_ROOT / "config" / "bench_state.json"
 RELEASE_MODE_PATH = PROJECT_ROOT / "config" / "release_mode.json"
+GUI_SESSION_LOG_PATH = PROJECT_ROOT / "debug" / "gui_session.log"
+_GUI_SESSION_ROTATE_BYTES = 2 * 1024 * 1024
+_GUI_SESSION_KEEP_BYTES = 1024 * 1024
+_RE_LOG_SPAM_SIG = re.compile(r"^\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\]\[[A-Z]{3}\]\[Px\d+\]\[Tx\d+\]")
 
 
 def load_release_info() -> tuple[bool, str]:
@@ -107,6 +116,83 @@ class BenchState:
     finish_ts: float = 0.0
     item_name: str = ""
     note: str = ""
+
+
+class CloudShellLaunchWorker(QThread):
+    """异步启动云游戏外壳并校验窗口是否真正拉起，避免进程闪退/缺 WebView2 时误报“已启动”。"""
+
+    succeeded = Signal(int, str)  # hwnd, warning_msg
+    failed = Signal(str)
+
+    def __init__(self, env_name: str, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.env_name = env_name
+
+    def run(self) -> None:
+        if not is_webview2_installed():
+            self.failed.emit(
+                "未检测到 Microsoft Edge WebView2 Runtime，云游戏外壳无法启动。"
+                f"请先下载安装：{WEBVIEW2_DOWNLOAD_URL}"
+            )
+            return
+
+        dead_proxy = detect_dead_local_system_proxy()
+        warn_msg = (
+            f"检测到本机残留失效系统代理 ({dead_proxy})，已自动为云游戏外壳绕过失效代理防白屏"
+            if dead_proxy
+            else ""
+        )
+
+        # 若目标窗口已存在，直接复用并置前
+        existing_hwnd = _find_preview_hwnd(self.env_name, "cloud")
+        if existing_hwnd:
+            try:
+                user32 = ctypes.windll.user32
+                if user32.IsIconic(existing_hwnd):
+                    user32.ShowWindow(existing_hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(existing_hwnd)
+            except Exception:
+                pass
+            self.succeeded.emit(existing_hwnd, warn_msg)
+            return
+
+        cmd = [_resolve_python_exe(), "-X", "utf8", str(PROJECT_ROOT / "launch_cloud_shell.py"), "--env", self.env_name]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(PROJECT_ROOT),
+                env=_utf8_subprocess_env(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:
+            self.failed.emit(f"无法启动外壳进程: {exc}")
+            return
+
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            hwnd = _find_preview_hwnd(self.env_name, "cloud")
+            if hwnd:
+                self.succeeded.emit(hwnd, warn_msg)
+                return
+            rc = proc.poll()
+            if rc is not None and rc != 0:
+                out_raw = b""
+                try:
+                    if proc.stdout:
+                        out_raw = proc.stdout.read() or b""
+                except Exception:
+                    pass
+                detail = _decode_bytes_line(out_raw).strip()
+                self.failed.emit(detail or f"云游戏外壳异常退出 (exit={rc})，请检查是否被杀毒软件拦截或缺少 WebView2 Runtime。")
+                return
+            time.sleep(0.25)
+
+        self.failed.emit(
+            "已执行启动命令但 10 秒内未检测到云游戏外壳窗口，请检查 cloud-shell/maaend-cloud.exe "
+            "是否被杀毒软件拦截，或确认已安装 Microsoft Edge WebView2 Runtime。"
+        )
 
 
 class ProfitFetchWorker(QThread):
@@ -453,9 +539,13 @@ class AppState(QObject):
         self._last_alert_mtime: float = 0.0
         self._last_bench_mtime: float = 0.0
         self._capture_in_flight: bool = False
+        self._cloud_sleeping_until: str = ""
         self._window_visible: bool = True
         self._workers: list[QThread] = []
         self._raw_log_history: list[str] = []
+        self._last_log_spam_sig: str = ""
+        self._log_spam_repeat_count: int = 0
+        self._append_session_log_file(f"\n--- GUI 会话启动 ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')}) ---")
 
         self._load_bench_state()
         self.log_received.connect(self._on_raw_log_received)
@@ -625,23 +715,28 @@ class AppState(QObject):
 
     def launch_cloud_shell(self, env_name: str | None = None) -> None:
         env = "prod" if self.is_release_mode else (env_name or str(self.gui_settings.get("env", "prod")))
-        cmd = [_resolve_python_exe(), "-X", "utf8", str(PROJECT_ROOT / "launch_cloud_shell.py"), "--env", env]
-        try:
-            subprocess.Popen(
-                cmd,
-                cwd=str(PROJECT_ROOT),
-                env=_utf8_subprocess_env(),
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            tag = "" if self.is_release_mode else f" ({env.upper()})"
+        tag = "" if self.is_release_mode else f" ({env.upper()})"
+        self.log_received.emit(f"[GUI] 正在启动云游戏外壳{tag}...")
+        worker = CloudShellLaunchWorker(env, parent=self)
+        self._track_worker(worker)
+
+        def on_ok(_hwnd: int, warn_msg: str) -> None:
+            if warn_msg:
+                self.log_received.emit(f"[GUI] ⚠️ {warn_msg}")
             self.log_received.emit(f"[GUI] 已启动云游戏外壳{tag}")
             self.toast_requested.emit(
                 "success",
                 f"已启动云游戏外壳{tag}",
-                "浏览器窗口正在打开，如已登录可直接点击自动进特勤处或启动挂机",
+                warn_msg or "浏览器窗口已就绪，如已登录可直接点击自动进特勤处或启动挂机",
             )
-        except Exception as exc:
-            self.toast_requested.emit("error", "启动外壳失败", str(exc))
+
+        def on_err(err: str) -> None:
+            self.log_received.emit(f"[GUI] ❌ 启动云游戏外壳失败: {err}")
+            self.toast_requested.emit("error", "启动云游戏外壳失败", err)
+
+        worker.succeeded.connect(on_ok)
+        worker.failed.connect(on_err)
+        worker.start()
 
     def set_window_visible(self, visible: bool) -> None:
         self._window_visible = bool(visible)
@@ -703,6 +798,11 @@ class AppState(QObject):
         def on_err(err: str) -> None:
             self._capture_in_flight = False
             if not silent:
+                if self.is_running and self._cloud_sleeping_until and "未找到目标窗口" in err:
+                    msg = f"当前处于省时长休眠中，云游戏外壳已自动关闭，将在 {self._cloud_sleeping_until} 自动唤醒"
+                    self.toast_requested.emit("info", "云游戏省时长休眠中", msg)
+                    self.log_received.emit(f"[GUI] {msg}")
+                    return
                 self.toast_requested.emit("warning", "截图失败", err)
                 self.log_received.emit(f"[GUI] ⚠️ 截图失败: {err}")
 
@@ -822,16 +922,26 @@ class AppState(QObject):
         label = self._current_task_label
         self._runner_proc = None
         self._current_task_label = ""
+        self._cloud_sleeping_until = ""
         self.task_state_changed.emit(False, "")
         self.log_received.emit(f"═══ 任务结束 [{label}] (exit={exit_code}) ═══")
 
-        # 刷新磁盘状态（收益缓存、排除列表、满仓告警）
+        # 刷新磁盘状态（收益缓存、排除列表、工作台进度、满仓告警）
         cached = load_cached_profit_plan()
         if cached:
             self.profit_plan = cached
             self.profit_plan_updated.emit(cached)
         self.excludes = load_persisted_excludes()
         self.excludes_updated.emit(self.excludes)
+        if BENCH_STATE_PATH.is_file():
+            self._load_bench_state()
+        else:
+            for b in self.benches.values():
+                if b.status == "claiming":
+                    b.status = "completed"
+                elif b.status == "starting":
+                    b.status = "idle"
+        self.benches_updated.emit()
         self._poll_files(force=True)
 
         if exit_code == 0:
@@ -849,6 +959,11 @@ class AppState(QObject):
     _RE_BENCH_LINE = re.compile(r"-\s+\S+\((tech|work|medical|armor)\s*\):\s*(.+)")
     _RE_TIME = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})")
     _RE_CRAFT_START = re.compile(r"开始制造\s+(.+)$")
+    _RE_CLOUD_SLEEP_WAKE = re.compile(r"已退出云游戏(?:并关闭外壳)?省时长.*?预计\s+(\d{2}:\d{2}:\d{2})")
+    _RE_CLAIM_START = re.compile(r"收取\s+(\S+)\s+完成物品")
+    _RE_CLAIM_OK = re.compile(r"(\S+)\s+领取成功")
+    _RE_ENTER_CRAFT = re.compile(r"进入\s+(\S+)\s+尝试第\s*\d+\s*候选:\s*(.+?)\s*\(")
+    _LABEL_TO_DEP = {label: dep for dep, label in DEPARTMENT_LABELS.items()}
 
     def _load_bench_state(self) -> None:
         if not BENCH_STATE_PATH.is_file():
@@ -862,6 +977,7 @@ class AppState(QObject):
         if not isinstance(raw_benches, dict):
             return
         now = time.time()
+        running = self._runner_proc is not None
         for dep in DEPARTMENTS:
             item = raw_benches.get(dep)
             if not isinstance(item, dict):
@@ -870,6 +986,11 @@ class AppState(QObject):
             status = str(item.get("status") or "unknown")
             finish_ts = float(item.get("finish_ts") or 0.0)
             note = str(item.get("note") or "")
+            if running and (
+                (b.status == "starting" and status == "idle")
+                or (b.status == "claiming" and status == "completed")
+            ):
+                continue
             if status == "crafting" and finish_ts > 0:
                 rem = int(round(finish_ts - now))
                 if rem > 0:
@@ -890,24 +1011,42 @@ class AppState(QObject):
 
     def _save_bench_state(self) -> None:
         try:
+            benches_payload: dict[str, dict[str, Any]] = {}
+            for dep, b in self.benches.items():
+                persisted_status = b.status
+                if persisted_status == "claiming":
+                    persisted_status = "completed"
+                elif persisted_status == "starting":
+                    persisted_status = "idle"
+                benches_payload[dep] = {
+                    "status": persisted_status,
+                    "finish_ts": round(b.finish_ts, 3) if persisted_status == "crafting" else 0.0,
+                    "note": b.note,
+                }
             payload = {
                 "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                "benches": {
-                    dep: {
-                        "status": b.status,
-                        "finish_ts": round(b.finish_ts, 3) if b.status == "crafting" else 0.0,
-                        "note": b.note,
-                    }
-                    for dep, b in self.benches.items()
-                },
+                "benches": benches_payload,
             }
             BENCH_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            BENCH_STATE_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_path = BENCH_STATE_PATH.with_name(f"{BENCH_STATE_PATH.name}.{os.getpid()}.tmp")
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, BENCH_STATE_PATH)
             self._last_bench_mtime = BENCH_STATE_PATH.stat().st_mtime
         except Exception:
             pass
 
     def _parse_log_line(self, line: str) -> None:
+        sm = self._RE_CLOUD_SLEEP_WAKE.search(line)
+        if sm:
+            self._cloud_sleeping_until = sm.group(1)
+            return
+        if (
+            "休眠结束，正在自动唤醒云游戏外壳" in line
+            or "已匹配云游戏外壳窗口" in line
+            or "云游戏外壳已启动" in line
+        ):
+            self._cloud_sleeping_until = ""
+
         m = self._RE_BENCH_LINE.search(line)
         if m:
             dep = m.group(1)
@@ -950,7 +1089,44 @@ class AppState(QObject):
                     self.benches[dep].note = "仓库空间不足"
                     self._save_bench_state()
                     self.benches_updated.emit()
-                    break
+                    return
+
+        cm = self._RE_CLAIM_START.search(line)
+        if cm:
+            dep = self._LABEL_TO_DEP.get(cm.group(1))
+            if dep:
+                b = self.benches[dep]
+                b.status = "claiming"
+                b.remaining_sec = 0
+                b.finish_ts = 0.0
+                b.note = "正在领取产物..."
+                self.benches_updated.emit()
+            return
+
+        co = self._RE_CLAIM_OK.search(line)
+        if co:
+            dep = self._LABEL_TO_DEP.get(co.group(1))
+            if dep:
+                b = self.benches[dep]
+                b.status = "idle"
+                b.remaining_sec = 0
+                b.finish_ts = 0.0
+                b.note = "已领取，准备制造"
+                self._save_bench_state()
+                self.benches_updated.emit()
+            return
+
+        em = self._RE_ENTER_CRAFT.search(line)
+        if em:
+            dep = self._LABEL_TO_DEP.get(em.group(1))
+            if dep:
+                b = self.benches[dep]
+                b.status = "starting"
+                b.remaining_sec = 0
+                b.finish_ts = 0.0
+                b.note = f"开造中: {em.group(2).strip()}"
+                self.benches_updated.emit()
+            return
 
     # ---------- 定时器与文件监听 ----------
 
@@ -1022,14 +1198,52 @@ class AppState(QObject):
             self.stash_alert = {}
             self.stash_alert_updated.emit({})
 
+    def _append_session_log_file(self, line: str) -> None:
+        """将 GUI 原始运行日志持久化到 debug/gui_session.log（超 2 MB 自动截留最近 1 MB），避免重启后反馈无 GUI 日志。"""
+        try:
+            GUI_SESSION_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            if GUI_SESSION_LOG_PATH.is_file() and GUI_SESSION_LOG_PATH.stat().st_size > _GUI_SESSION_ROTATE_BYTES:
+                raw = GUI_SESSION_LOG_PATH.read_bytes()[-_GUI_SESSION_KEEP_BYTES:]
+                nl = raw.find(b"\n")
+                if nl >= 0:
+                    raw = raw[nl + 1 :]
+                GUI_SESSION_LOG_PATH.write_bytes(raw)
+            with GUI_SESSION_LOG_PATH.open("a", encoding="utf-8", errors="replace") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+    def _flush_log_spam_summary(self) -> None:
+        if self._log_spam_repeat_count > 0:
+            ts = datetime.now().strftime("%H:%M:%S")
+            note = f"[{ts}] ... [上述底层错误连续刷屏重复 {self._log_spam_repeat_count} 次，已自动折叠] ..."
+            self._raw_log_history.append(note)
+            self._append_session_log_file(note)
+            self._log_spam_repeat_count = 0
+
     def _on_raw_log_received(self, raw_line: str) -> None:
         entry = format_log_entry(raw_line)
-        self._raw_log_history.append(f"[{entry.timestamp}] {entry.raw_text}")
-        if len(self._raw_log_history) > 2500:
-            self._raw_log_history = self._raw_log_history[-2000:]
+        formatted = f"[{entry.timestamp}] {entry.raw_text}"
+
+        # 对高频底层截屏报错等刷屏行做折叠，避免几千条重复错误把前序有效业务日志顶出缓存
+        spam_sig = ""
+        if any(k in entry.raw_text for k in ("PrintWindowScreencap", "Win32ControlUnitMgr::screencap", "handle_screencap")):
+            spam_sig = _RE_LOG_SPAM_SIG.sub("", entry.raw_text).strip()
+
+        if spam_sig and spam_sig == self._last_log_spam_sig:
+            self._log_spam_repeat_count += 1
+        else:
+            self._flush_log_spam_summary()
+            self._last_log_spam_sig = spam_sig
+            self._raw_log_history.append(formatted)
+            self._append_session_log_file(formatted)
+            if len(self._raw_log_history) > 8000:
+                self._raw_log_history = self._raw_log_history[-6000:]
+
         self.log_entry_received.emit(entry)
 
     def get_raw_log_history(self) -> list[str]:
+        self._flush_log_spam_summary()
         return list(self._raw_log_history)
 
     def check_for_updates(self, *, manual: bool = False) -> None:

@@ -156,4 +156,140 @@
         },
         true,
     );
+
+    // 兜底自动关闭 START 云游戏退游后的结算推荐弹窗（「完成游戏 / 意犹未尽？再开一把 / 本次体验 XXmin」），
+    // 防止在非关壳场景（如单次运行或手动退出后）遮罩拦截底层「启动游戏」点击。
+    // 严格排除「确认退出」弹窗，避免干扰正常退游确认流程。
+    const SUMMARY_MODAL_RE = /意犹未尽|本次体验|再开一把|完成游戏/;
+    const CONFIRM_EXIT_RE = /确认退出/;
+    let lastSummaryDismissAt = 0;
+
+    function isVisibleElement(el) {
+        if (!el || !(el instanceof Element)) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity || "1") <= 0.05) {
+            return false;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width >= 8 && rect.height >= 8;
+    }
+
+    function findSummaryModalContainer(root) {
+        const viewportArea = Math.max(1, window.innerWidth * window.innerHeight);
+        let modalEl = null;
+        let smallestArea = Infinity;
+
+        const consider = (el) => {
+            if (!isVisibleElement(el)) return;
+            const txt = (el.innerText || "").trim();
+            if (!txt || txt.length > 800) return;
+            if (CONFIRM_EXIT_RE.test(txt)) return;
+            if (!SUMMARY_MODAL_RE.test(txt)) return;
+            const r = el.getBoundingClientRect();
+            const area = r.width * r.height;
+            if (r.width >= 260 && r.height >= 220 && area > 40000 && area < viewportArea * 0.9 && area < smallestArea) {
+                smallestArea = area;
+                modalEl = el;
+            }
+        };
+
+        const candidates = root.querySelectorAll(
+            '[role="dialog"], [class*="modal"], [class*="Modal"], [class*="dialog"], [class*="Dialog"], [class*="popup"], [class*="Popup"]',
+        );
+        for (const el of candidates) consider(el);
+        if (modalEl) return modalEl;
+
+        // 兼容混淆类名弹窗：从包含结算文案的叶子元素向上寻找最小弹窗容器
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let node = null;
+        while ((node = walker.nextNode())) {
+            const val = (node.nodeValue || "").trim();
+            if (!val || !SUMMARY_MODAL_RE.test(val)) continue;
+            let cur = node.parentElement;
+            for (let depth = 0; depth < 8 && cur && cur !== root; depth++) {
+                consider(cur);
+                cur = cur.parentElement;
+            }
+        }
+        return modalEl;
+    }
+
+    function dismissCloudExitSummaryModal() {
+        const now = performance.now();
+        if (now - lastSummaryDismissAt < 1200) return;
+        const root = document.body;
+        if (!root) return;
+
+        const modalEl = findSummaryModalContainer(root);
+        if (!modalEl) return;
+
+        const closeSelectors = [
+            '[class*="close"]',
+            '[class*="Close"]',
+            '[aria-label*="关闭"]',
+            '[aria-label*="close" i]',
+            '[title*="关闭"]',
+            'button[class*="icon"]',
+        ];
+        for (const sel of closeSelectors) {
+            const btns = modalEl.querySelectorAll(sel);
+            for (const btn of btns) {
+                if (!isVisibleElement(btn)) continue;
+                const r = btn.getBoundingClientRect();
+                if (r.width <= 80 && r.height <= 80) {
+                    lastSummaryDismissAt = now;
+                    btn.click();
+                    return;
+                }
+            }
+        }
+
+        // 兜底：点击弹窗右上角关闭图标（例如纯 SVG / span / i 渲染的「×」）
+        const mr = modalEl.getBoundingClientRect();
+        let bestCorner = null;
+        let bestScore = Infinity;
+        for (const el of modalEl.querySelectorAll("button, a, span, div, i, svg")) {
+            if (!isVisibleElement(el)) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width > 64 || r.height > 64 || r.width < 10 || r.height < 10) continue;
+            if (r.right < mr.right - 72 || r.top > mr.top + 72) continue;
+            const score = (mr.right - r.right) + (r.top - mr.top) + r.width * 0.2;
+            if (score < bestScore) {
+                bestScore = score;
+                bestCorner = el;
+            }
+        }
+        if (bestCorner) {
+            lastSummaryDismissAt = now;
+            bestCorner.click();
+        }
+    }
+
+    if (typeof window !== "undefined" && /start\.qq\.com/i.test(window.location.hostname || "")) {
+        let timerId = null;
+        const scheduleCheck = () => {
+            if (timerId !== null) return;
+            timerId = window.setTimeout(() => {
+                timerId = null;
+                try {
+                    dismissCloudExitSummaryModal();
+                } catch (_) {}
+            }, 350);
+        };
+        window.addEventListener("DOMContentLoaded", () => {
+            try {
+                const observer = new MutationObserver(scheduleCheck);
+                observer.observe(document.documentElement || document.body, {
+                    childList: true,
+                    subtree: true,
+                });
+            } catch (_) {}
+            scheduleCheck();
+        });
+        window.setInterval(() => {
+            try {
+                dismissCloudExitSummaryModal();
+            } catch (_) {}
+        }, 2500);
+    }
 })();
