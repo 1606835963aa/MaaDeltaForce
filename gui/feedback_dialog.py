@@ -136,12 +136,12 @@ class FeedbackDialog(MessageBoxBase):
         self.edit_contact = LineEdit(self)
         self.edit_contact.setPlaceholderText("联系方式（选填，如微信 / QQ / 邮箱 / GitHub 昵称，便于同步修复进度）")
 
-        # 附件勾选区（单勾选框，自动打包运行记录 + 底层识别日志 + 脱敏配置）
-        self.chk_diagnostics = CheckBox("附带脱敏诊断日志（含运行记录、底层识别详情与脱敏配置，推荐）", self)
+        # 附件勾选区（单勾选框，自动打包全链路摘要、运行记录、外壳日志、打码截图与脱敏配置）
+        self.chk_diagnostics = CheckBox("附带脱敏诊断包（含全链路摘要、运行记录、外壳日志、打码截图与脱敏配置，推荐）", self)
         self.chk_diagnostics.setChecked(True)
 
         self.privacy_lbl = CaptionLabel(
-            "隐私保护：上传前自动抹除游戏 CNUID、系统用户名、本机路径与 Webhook 密钥，绝不上传云游戏登录态缓存。",
+            "隐私保护：上传前自动抹除游戏 CN-UID 水印、游戏聊天、系统用户名、本机路径与 Webhook 密钥，绝不上传云游戏登录态缓存。",
             self,
         )
         self.privacy_lbl.setWordWrap(True)
@@ -277,6 +277,7 @@ class FeedbackDialog(MessageBoxBase):
                 contact=self.edit_contact.text().strip(),
                 gui_log_lines=self.state.get_raw_log_history() if self.chk_diagnostics.isChecked() else None,
                 include_maafw_log=self.chk_diagnostics.isChecked(),
+                include_screenshots=self.chk_diagnostics.isChecked(),
                 env_name=env_name,
                 output_path=Path(path),
             )
