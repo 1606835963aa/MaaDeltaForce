@@ -3,8 +3,10 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import time
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -61,19 +63,34 @@ class CdpCloudController(CustomController):
     并自动换算物理截图坐标与 CSS 视口坐标（兼容任意 Windows DPI 缩放）。
     """
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 9229, timeout: float = 15.0) -> None:
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 9229,
+        timeout: float = 15.0,
+        inject_js_path: str | Path | None = None,
+        screenshot_format: str | None = None,
+        preview_path: str | Path | None = None,
+    ) -> None:
         super().__init__()
         self.host = host
         self.port = int(port)
         self.timeout = float(timeout)
+        self.inject_js_path = Path(inject_js_path) if inject_js_path else None
+        fmt = (screenshot_format or os.environ.get("DFM_CDP_SCREENSHOT_FORMAT") or "png").strip().lower()
+        self.screenshot_format = "jpeg" if fmt in ("jpg", "jpeg") else "png"
+        env_preview = os.environ.get("DFM_PREVIEW_PATH", "").strip()
+        self.preview_path = Path(preview_path) if preview_path else (Path(env_preview) if env_preview else None)
+        self._last_preview_ts: float = 0.0
+        self._last_metrics_ts: float = 0.0
         self._ws: websocket.WebSocket | None = None
         self._msg_id: int = 0
         self._last_css_x: float = 100.0
         self._last_css_y: float = 100.0
-        self._raw_w: int = 1920
-        self._raw_h: int = 1080
-        self._css_w: float = 1920.0
-        self._css_h: float = 1080.0
+        self._raw_w: int = 1280
+        self._raw_h: int = 720
+        self._css_w: float = 1280.0
+        self._css_h: float = 720.0
         self._active_buttons: int = 0
         self._active_modifiers: int = 0
         self._target_url: str = ""
@@ -148,33 +165,77 @@ class CdpCloudController(CustomController):
         except Exception:
             pass
 
+    def _inject_shell_script(self) -> None:
+        if not self.inject_js_path or not self.inject_js_path.is_file():
+            return
+        try:
+            script = self.inject_js_path.read_text(encoding="utf-8")
+            self._send_cdp("Page.enable")
+            self._send_cdp("Page.addScriptToEvaluateOnNewDocument", {"source": script})
+            self._send_cdp("Runtime.evaluate", {"expression": script})
+            print(f"[CDP] 已注入外壳适配脚本: {self.inject_js_path.name}")
+        except Exception as exc:
+            print(f"[CDP] 注入外壳脚本失败（忽略继续）: {exc}")
+
     def connect(self) -> bool:
         try:
             ws_url = self._discover_ws_url()
             self._ws = websocket.create_connection(ws_url, timeout=self.timeout, http_proxy_host=None)
+            self._inject_shell_script()
             self._refresh_viewport_metrics()
+            self._last_metrics_ts = time.monotonic()
             print(
                 f"[CDP] 已连接 {ws_url} | css={int(self._css_w)}x{int(self._css_h)} "
-                f"| title={self._target_title!r} | url={self._target_url}"
+                f"| fmt={self.screenshot_format} | title={self._target_title!r} | url={self._target_url}"
             )
             return True
         except Exception as exc:
             print(f"[CDP] 连接失败 ({self.host}:{self.port}): {exc}")
             return False
 
+    def close(self) -> None:
+        if self._ws is not None:
+            try:
+                self._ws.close()
+            except Exception:
+                pass
+            self._ws = None
+
     def request_uuid(self) -> str:
         return f"cdp-{self.host}-{self.port}"
 
+    def _save_preview_frame(self, img_rgb: np.ndarray) -> None:
+        if not self.preview_path:
+            return
+        now = time.monotonic()
+        if now - self._last_preview_ts < 1.0:
+            return
+        self._last_preview_ts = now
+        try:
+            self.preview_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.preview_path.with_name(f"{self.preview_path.name}.{os.getpid()}.tmp")
+            Image.fromarray(img_rgb).save(tmp_path, format="JPEG", quality=78)
+            os.replace(tmp_path, self.preview_path)
+        except Exception:
+            pass
+
     def screencap(self) -> np.ndarray:
-        self._refresh_viewport_metrics()
-        res = self._send_cdp("Page.captureScreenshot", {"format": "png"})
+        now = time.monotonic()
+        if now - self._last_metrics_ts > 10.0:
+            self._refresh_viewport_metrics()
+            self._last_metrics_ts = now
+        params: dict[str, Any] = {"format": self.screenshot_format}
+        if self.screenshot_format == "jpeg":
+            params["quality"] = 92
+        res = self._send_cdp("Page.captureScreenshot", params)
         data = base64.b64decode(res["data"])
         try:
             with Image.open(io.BytesIO(data)) as pil_img:
                 rgb = np.asarray(pil_img.convert("RGB"), dtype=np.uint8)
+            self._save_preview_frame(rgb)
             img = np.ascontiguousarray(rgb[:, :, ::-1])
         except Exception as exc:
-            raise RuntimeError(f"CDP 截图 PNG 解码失败: {exc}") from exc
+            raise RuntimeError(f"CDP 截图解码失败: {exc}") from exc
         self._raw_h, self._raw_w = img.shape[:2]
         return img
 

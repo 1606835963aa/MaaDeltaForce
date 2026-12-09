@@ -84,9 +84,16 @@
 
 ### 💡 运行环境要求
 
-- **操作系统**：Windows 10 / Windows 11（64 位）
-- **运行组件**：系统自带 Microsoft Edge WebView2 Runtime（Win10/11 默认已安装）
+- **操作系统**：Windows 10 / Windows 11（64 位），或 **Linux / NAS Docker（支持 `linux/amd64` 与 `linux/arm64`）**
+- **运行组件**：Windows 需自带 Microsoft Edge WebView2 Runtime（Win10/11 默认已安装）；Docker 部署内置轻量 Chromium 与按需扫码 noVNC
 - **账号要求**：拥有腾讯 START 云游戏《三角洲行动》国服登录资格
+
+### 方式二：NAS / Linux 服务器 Docker 7×24 部署（ARM64 & AMD64）
+
+适用于绿联、群晖、威联通、飞牛 fnOS、树莓派及各类 Linux 服务器，采用“常驻极简 Web 控制台（待机约 30–50 MB）+ 按需拉起收菜进程并即刻回收内存”架构，支持手机/电脑一键暂停防顶号、免打扰时段与按需扫码桌面：
+
+- 完整部署与配置文档请查看：[docker/README.md](./docker/README.md)
+- 一键启动：`docker compose up -d`，浏览器访问 `http://<设备IP>:18080` 即可。
 
 ---
 

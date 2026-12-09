@@ -25,3 +25,9 @@ tools/build_cache/
 
 # Local reference clones
 MaaFramework/
+
+# NAS / Docker runtime data & local scratch
+tmp/
+data/
+config/web_state.json
+config/web_settings.json

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-from ctypes import wintypes
 import json
+import os
 import re
 import signal
 import subprocess
@@ -14,14 +14,25 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+if sys.platform == "win32":
+    from ctypes import wintypes
+else:
+    wintypes = None  # type: ignore[assignment]
+
 import numpy as np
 from PIL import Image
-from maa.controller import (
-    CustomController,
-    MaaWin32InputMethodEnum,
-    MaaWin32ScreencapMethodEnum,
-    Win32Controller,
-)
+from maa.controller import CustomController
+
+try:
+    from maa.controller import (
+        MaaWin32InputMethodEnum,
+        MaaWin32ScreencapMethodEnum,
+        Win32Controller,
+    )
+except ImportError:
+    MaaWin32InputMethodEnum = None  # type: ignore[assignment]
+    MaaWin32ScreencapMethodEnum = None  # type: ignore[assignment]
+    Win32Controller = None  # type: ignore[assignment]
 from maa.resource import Resource
 from maa.tasker import Tasker
 from maa.toolkit import Toolkit
@@ -128,7 +139,7 @@ def _cloud_shell_window_regex(env_name: str) -> str:
 
 
 def _is_hwnd_alive(hwnd: int) -> bool:
-    if not hwnd:
+    if sys.platform != "win32" or not hwnd or wintypes is None:
         return False
     try:
         return bool(ctypes.windll.user32.IsWindow(wintypes.HWND(int(hwnd))))
@@ -138,6 +149,8 @@ def _is_hwnd_alive(hwnd: int) -> bool:
 
 def close_cloud_shell_windows(env_name: str, timeout_sec: float = 5.0) -> int:
     """仅关闭当前环境对应的 DeltaForce CloudShell 外壳窗口（绝不误杀其他 MaaEnd/异环境窗口）。"""
+    if sys.platform != "win32" or wintypes is None:
+        return 0
     cls_pat = re.compile(r"^MaaEnd\.CloudShell$")
     win_pat = re.compile(_cloud_shell_window_regex(env_name))
     matched_hwnds: list[int] = []
@@ -181,10 +194,10 @@ def close_cloud_shell_windows(env_name: str, timeout_sec: float = 5.0) -> int:
     return len(matched_hwnds)
 
 
-def _cdp_page_ready(port: int) -> bool:
+def _cdp_page_ready(port: int, host: str = "127.0.0.1") -> bool:
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        raw = opener.open(f"http://127.0.0.1:{port}/json/list", timeout=1.5).read().decode("utf-8")
+        raw = opener.open(f"http://{host}:{port}/json/list", timeout=1.5).read().decode("utf-8")
         targets = json.loads(raw)
         return any(t.get("type") == "page" and t.get("webSocketDebuggerUrl") for t in targets)
     except Exception:
@@ -255,18 +268,34 @@ def create_controller(args: argparse.Namespace):
     )
 
     if ctrl_mode == "cdp":
-        if not _cdp_page_ready(args.cdp_port) and should_auto_launch:
-            print(f"[Runner][{args.env.upper()}] 未检测到 CDP 云游戏外壳 (127.0.0.1:{args.cdp_port})，正在自动启动 (1280x720)...")
+        cdp_host = getattr(args, "cdp_host", "127.0.0.1") or "127.0.0.1"
+        if not _cdp_page_ready(args.cdp_port, host=cdp_host) and should_auto_launch and sys.platform == "win32":
+            print(f"[Runner][{args.env.upper()}] 未检测到 CDP 云游戏外壳 ({cdp_host}:{args.cdp_port})，正在自动启动 (1280x720)...")
             _launch_cloud_shell_process(args.env, debug_port=args.cdp_port)
             deadline = time.time() + 25.0
             while time.time() < deadline:
-                if _cdp_page_ready(args.cdp_port):
+                if _cdp_page_ready(args.cdp_port, host=cdp_host):
                     break
                 time.sleep(0.5)
             time.sleep(3.0)
-        print(f"[Runner][{args.env.upper()}] 使用 CDP 控制器连接 127.0.0.1:{args.cdp_port}")
-        ctrl = CdpCloudController(host="127.0.0.1", port=args.cdp_port)
+        inject_js = getattr(args, "cdp_inject_js", "") or ""
+        if not inject_js and sys.platform != "win32":
+            default_js = PROJECT_ROOT / "cloud-shell" / "start_inject.js"
+            if default_js.is_file():
+                inject_js = str(default_js)
+        preview_path = getattr(args, "preview_path", "") or None
+        print(f"[Runner][{args.env.upper()}] 使用 CDP 控制器连接 {cdp_host}:{args.cdp_port}")
+        ctrl = CdpCloudController(
+            host=cdp_host,
+            port=args.cdp_port,
+            timeout=float(getattr(args, "cdp_timeout", 20.0) or 20.0),
+            inject_js_path=inject_js or None,
+            screenshot_format=getattr(args, "cdp_screenshot_format", None) or None,
+            preview_path=preview_path,
+        )
     elif ctrl_mode == "cloud":
+        if sys.platform != "win32" or Win32Controller is None:
+            raise RuntimeError("非 Windows 平台不支持 Win32 cloud 控制器，请使用 --controller cdp")
         win_regex = _cloud_shell_window_regex(args.env)
         try:
             hwnd, cls, title = find_target_hwnd(r"^MaaEnd\.CloudShell$", win_regex)
@@ -328,7 +357,18 @@ def main() -> int:
         default=None,
         help="控制器类型（留空则 prod 默认 cloud，dev 默认 cdp）",
     )
+    parser.add_argument("--cdp-host", default="127.0.0.1", help="CDP 调试主机地址 (默认: 127.0.0.1)")
     parser.add_argument("--cdp-port", type=int, default=9229, help="CDP 调试端口 (默认: 9229)")
+    parser.add_argument("--cdp-timeout", type=float, default=20.0, help="CDP 单次命令超时秒数 (默认: 20)")
+    parser.add_argument("--cdp-inject-js", default="", help="CDP 连接时自动注入的 JS 文件路径")
+    parser.add_argument("--cdp-screenshot-format", choices=["png", "jpeg"], default=None, help="CDP 截屏格式 (默认 png)")
+    parser.add_argument("--preview-path", default="", help="可选：保存最新预览帧 JPEG 的文件路径")
+    parser.add_argument("--cycle-idx", type=int, default=0, help="初始循环轮次编号（供外部调度器跨进程续接）")
+    parser.add_argument(
+        "--exit-on-sleep-file",
+        default="",
+        help="可选：当本轮完成后需要休眠/停止/重连时，将调度指令 JSON 写入该文件并立即退出进程以释放全部内存",
+    )
     parser.add_argument(
         "--task",
         default="BlackSiteAutoCraftEntry",
@@ -377,6 +417,11 @@ def main() -> int:
 
     orchestrator = BlackSiteCraftOrchestrator()
     resource = Resource()
+    if sys.platform != "win32" and hasattr(resource, "use_cpu"):
+        try:
+            resource.use_cpu()
+        except Exception:
+            pass
     resource.register_custom_action("BlackSiteFetchProfitsAction", BlackSiteFetchProfitsAction())
     resource.register_custom_action("BlackSiteCraftOrchestrator", orchestrator)
 
@@ -387,10 +432,16 @@ def main() -> int:
     print(f"[Runner][{args.env.upper()}] 资源加载完成，已加载节点数: {len(resource.node_list)}")
 
     stop_requested = False
+    active_tasker: list[Tasker] = []
 
     def _on_stop_signal(_signum: int, _frame: Any) -> None:
         nonlocal stop_requested
         stop_requested = True
+        if active_tasker:
+            try:
+                active_tasker[0].post_stop()
+            except Exception:
+                pass
 
     for sig_name in ("SIGINT", "SIGTERM"):
         sig_obj = getattr(signal, sig_name, None)
@@ -423,6 +474,7 @@ def main() -> int:
         raise last_exc or RuntimeError("控制器连接失败")
 
     tasker = Tasker()
+    active_tasker.append(tasker)
     controller = _connect_and_bind(tasker)
 
     ctrl_mode = args.controller or ("cdp" if args.env == "dev" else "cloud")
@@ -471,9 +523,18 @@ def main() -> int:
             override[args.task] = {"custom_action_param": cap_param}
         return override
 
-    cycle_idx = 0
+    cycle_idx = int(getattr(args, "cycle_idx", 0) or 0)
     consecutive_rebinds = 0
     max_consecutive_rebinds = 5
+    exit_on_sleep_file = Path(args.exit_on_sleep_file).resolve() if getattr(args, "exit_on_sleep_file", "") else None
+
+    def _write_handoff(payload: dict[str, Any]) -> None:
+        if not exit_on_sleep_file:
+            return
+        exit_on_sleep_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = exit_on_sleep_file.with_name(f"{exit_on_sleep_file.name}.{os.getpid()}.tmp")
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, exit_on_sleep_file)
 
     while not stop_requested:
         pipeline_override = _build_override(cycle_idx)
@@ -489,6 +550,16 @@ def main() -> int:
                 f"task_id={getattr(detail, 'task_id', None)}"
             )
             return 0 if job.succeeded else 1
+
+        if exit_on_sleep_file is not None:
+            _write_handoff(req)
+            print(
+                f"[Runner][{args.env.upper()}] 已将外部调度交接指令 ({req.get('action')}) "
+                f"写入 {exit_on_sleep_file.name}，退出工作进程释放内存"
+            )
+            if hasattr(controller, "close"):
+                controller.close()
+            return 0
 
         action = req.get("action")
         cycle_idx = int(req.get("cycle_idx", cycle_idx))

@@ -1,0 +1,30 @@
+services:
+  maadeltaforce:
+    # 正式部署可直接拉取双架构预构建镜像（支持 ARM64 绿联/树莓派 与 AMD64 群晖/飞牛/Linux服务器）：
+    # image: ghcr.io/1606835963aa/maadeltaforce:latest
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: maadeltaforce-nas
+    init: true
+    security_opt:
+      - seccomp:unconfined
+    # 限制峰值 CPU 防止云游戏软解抢占 NAS 其他服务资源（可根据设备核心数调整）
+    cpus: "2.5"
+    shm_size: "512m"
+    environment:
+      TZ: Asia/Shanghai
+      # 可选：强烈建议暴露到公网/穿透时设置控制台访问密码；留空则局域网免密直连
+      DFM_WEB_PASSWORD: ""
+      # 与下方映射的宿主机 noVNC 端口保持一致，便于控制台一键跳转扫码桌面
+      DFM_VNC_PUBLIC_PORT: "16080"
+      # 渲染模式：cpu（纯 2D 低耗，默认推荐）| swiftshader（软件 3D，仅在画面异常时切换）
+      DFM_RENDER_MODE: "cpu"
+      # 截屏格式：jpeg（推荐，ARM64 速度快且省内存）| png
+      DFM_CDP_SCREENSHOT_FORMAT: "jpeg"
+    ports:
+      - "18080:8080"   # Web 控制台端口
+      - "16080:6080"   # 按需扫码登录桌面 (noVNC) 端口（平时关闭，0 内存占用）
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
