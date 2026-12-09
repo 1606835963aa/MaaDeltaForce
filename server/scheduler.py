@@ -162,6 +162,9 @@ class NasScheduler:
         self._one_shot_requested: bool = False
         self._runner_proc: subprocess.Popen | None = None
         self._vnc_deadline_ts: float = 0.0
+        # 后端账号占用状态：offline | launching | in_game | exiting | login_desk | cooldown
+        self._account_phase: str = "offline"
+        self._account_cooldown_until: float = 0.0
 
         self.browser = LinuxBrowserManager(
             profile_dir=self.data_dir / "chrome-profile",
@@ -287,31 +290,172 @@ class NasScheduler:
         self._wakeup_event.set()
         self.log(f"[Server] ⏸ 已暂停自动收菜：{reason}（你可以安心上号游玩）")
 
+    def _compute_wake_ts_from_benches(self, now: float | None = None) -> float:
+        """
+        根据本地缓存的 config/bench_state.json 推算下次唤醒时间戳：
+        - 4 个工作台记录齐全且全部处于制造中（或满仓跳过），且最早唤醒时间仍在未来 -> 直接复用，无需重复上号
+        - 任意工作台空闲 / 已完成 / 已到期 / 记录不全 -> 返回 0.0（立即上号处理）
+        """
+        cur = time.time() if now is None else float(now)
+        bench_raw = _read_json_safe(self.config_dir / "bench_state.json")
+        benches = bench_raw.get("benches") if isinstance(bench_raw, dict) else None
+        if not isinstance(benches, dict):
+            return 0.0
+
+        try:
+            user_cfg = load_user_config()
+        except Exception:
+            user_cfg = {}
+        wake_lead = max(30, int(user_cfg.get("cloud_wake_lead_seconds") or 150))
+        stash_retry = max(60, int(user_cfg.get("stash_full_retry_interval") or 1800))
+
+        finish_times: list[float] = []
+        has_stash_full = False
+        for dep in DEPARTMENTS:
+            item = benches.get(dep)
+            if not isinstance(item, dict):
+                return 0.0
+            st = str(item.get("status") or "")
+            if st == "crafting":
+                ft = float(item.get("finish_ts") or 0.0)
+                if ft <= cur:
+                    return 0.0
+                finish_times.append(ft)
+            elif st == "stash_full":
+                has_stash_full = True
+            else:
+                return 0.0
+
+        candidates: list[float] = []
+        if finish_times:
+            candidates.append(min(finish_times) + 30.0 - float(wake_lead))
+        if has_stash_full:
+            updated_ts = 0.0
+            upd_str = str(bench_raw.get("updated_at") or "").strip()
+            if upd_str:
+                try:
+                    updated_ts = datetime.fromisoformat(upd_str).timestamp()
+                except Exception:
+                    updated_ts = 0.0
+            if updated_ts > 0.0:
+                candidates.append(updated_ts + float(stash_retry))
+            elif not finish_times:
+                return 0.0
+
+        if not candidates:
+            return 0.0
+        target_wake = min(candidates)
+        return target_wake if target_wake > cur + 30.0 else 0.0
+
+    def _get_account_status_locked(self, now: float, *, browser_running: bool, vnc_running: bool) -> dict[str, Any]:
+        if vnc_running:
+            return {
+                "online": False,
+                "state": "login_desk",
+                "label": "扫码桌面开启（未自动上号）",
+                "note": "仅打开了 START 网页供扫码，未自动启动游戏",
+                "cooldown_sec": 0,
+            }
+        if browser_running or self.status == "running":
+            if self._account_phase == "launching":
+                return {
+                    "online": True,
+                    "state": "launching",
+                    "label": "正在拉起云游戏（即将上号）",
+                    "note": "正在启动浏览器并连接腾讯 START，此时请勿在电脑/手机顶号",
+                    "cooldown_sec": 0,
+                }
+            if self._account_phase == "exiting":
+                return {
+                    "online": True,
+                    "state": "exiting",
+                    "label": "正在退游释放账号...",
+                    "note": "本轮收菜已完成，正在执行优雅退游，马上释放账号",
+                    "cooldown_sec": 0,
+                }
+            return {
+                "online": True,
+                "state": "in_game",
+                "label": "后端已上号（云游戏运行中）",
+                "note": "NAS 正在云游戏内执行收菜，此时自己上号会互相顶号（可点「暂停防顶号」中止）",
+                "cooldown_sec": 0,
+            }
+        if self._account_phase == "cooldown" and self._account_cooldown_until > now:
+            rem = max(1, int(self._account_cooldown_until - now))
+            return {
+                "online": False,
+                "state": "cooldown",
+                "label": "后端已关 · 云端残留释放中",
+                "note": f"上次为中途强退，本地浏览器已释放；云端会话最长残留约 {rem} 秒（现在自玩会直接顶掉云端）",
+                "cooldown_sec": rem,
+            }
+        self._account_phase = "offline"
+        self._account_cooldown_until = 0.0
+        return {
+            "online": False,
+            "state": "offline",
+            "label": "后端未上号（可安心自玩）",
+            "note": "当前无云游戏进程，不会占用你的游戏账号",
+            "cooldown_sec": 0,
+        }
+
     def resume(self) -> None:
+        now = time.time()
+        reused_wake_ts = 0.0
         with self._lock:
             self.paused = False
             self.pause_reason = ""
             self.consecutive_errors = 0
+            if self.loop_enabled and self.next_wake_ts <= now:
+                cached_wake = self._compute_wake_ts_from_benches(now)
+                if cached_wake > now:
+                    self.next_wake_ts = cached_wake
+                    reused_wake_ts = cached_wake
             if self.status in ("paused", "login_required", "security_blocked"):
                 self.status = "sleeping" if self.loop_enabled else "idle"
-                self.status_note = "已恢复自动调度" if self.loop_enabled else "待命"
+                if reused_wake_ts > 0:
+                    wake_str = datetime.fromtimestamp(reused_wake_ts).strftime("%H:%M:%S")
+                    self.status_note = f"已恢复调度并复用缓存倒计时，{wake_str} 自动唤醒"
+                else:
+                    self.status_note = "已恢复自动调度" if self.loop_enabled else "待命"
             self._persist_state()
         self._wakeup_event.set()
-        self.log("[Server] ▶ 已恢复自动收菜调度")
+        if reused_wake_ts > 0:
+            wake_full = datetime.fromtimestamp(reused_wake_ts).strftime("%Y-%m-%d %H:%M:%S")
+            self.log(f"[Server] ▶ 已恢复自动收菜调度（复用已保存倒计时，将于 {wake_full} 自动唤醒）")
+        else:
+            self.log("[Server] ▶ 已恢复自动收菜调度")
 
     def start_loop(self) -> None:
+        now = time.time()
+        reused_wake_ts = 0.0
         with self._lock:
             self.loop_enabled = True
             self.paused = False
             self.pause_reason = ""
             self.consecutive_errors = 0
-            if self.next_wake_ts <= time.time():
-                self.next_wake_ts = 0.0
+            if self.next_wake_ts <= now:
+                cached_wake = self._compute_wake_ts_from_benches(now)
+                if cached_wake > now:
+                    self.next_wake_ts = cached_wake
+                    reused_wake_ts = cached_wake
+                else:
+                    self.next_wake_ts = 0.0
+            else:
+                reused_wake_ts = self.next_wake_ts
             self.status = "sleeping"
-            self.status_note = "无人值守循环已开启"
+            if reused_wake_ts > 0:
+                wake_str = datetime.fromtimestamp(reused_wake_ts).strftime("%H:%M:%S")
+                self.status_note = f"已复用缓存倒计时，{wake_str} 自动唤醒（如手动改过制造台请点「立即收一次」）"
+            else:
+                self.status_note = "无人值守循环已开启"
             self._persist_state()
         self._wakeup_event.set()
-        self.log("[Server] 🚀 已开启无人值守循环")
+        if reused_wake_ts > 0:
+            wake_full = datetime.fromtimestamp(reused_wake_ts).strftime("%Y-%m-%d %H:%M:%S")
+            self.log(f"[Server] 🚀 已开启无人值守循环（复用已保存倒计时，无需重复上号，将于 {wake_full} 自动唤醒）")
+        else:
+            self.log("[Server] 🚀 已开启无人值守循环")
 
     def stop_loop(self) -> None:
         with self._lock:
@@ -491,13 +635,22 @@ class NasScheduler:
 
         login_required_hit = False
         security_verify_hit = False
+        entered_cloud_session = False
+        clean_cloud_exit = False
         exit_code = -1
 
         try:
+            with self._lock:
+                self._account_phase = "launching"
+                self._account_cooldown_until = 0.0
             self.browser.start_browser(for_login=False)
 
             if self.paused or self._shutdown_event.is_set():
                 return
+
+            entered_cloud_session = True
+            with self._lock:
+                self._account_phase = "in_game"
 
             if is_loop_cycle:
                 task_name = "BlackSiteProfitLoopEntry" if mode == "profit" else "BlackSiteCraftLoopEntry"
@@ -565,8 +718,22 @@ class NasScheduler:
                 self.log(line)
                 if "尚未登录" in line or "CloudStartLoginRequired" in line:
                     login_required_hit = True
+                    clean_cloud_exit = True
                 if "安全验证" in line or "G.T.I. SECURITY" in line:
                     security_verify_hit = True
+                if (
+                    "正在优雅退出 START 云游戏" in line
+                    or "自动退出云游戏以节省时长" in line
+                    or "正在安全退出云游戏以节省时长" in line
+                ):
+                    with self._lock:
+                        self._account_phase = "exiting"
+                if (
+                    "退出云游戏结果: succeeded=True" in line
+                    or "已将外部调度交接指令 (close_shell_and_sleep)" in line
+                    or "已将外部调度交接指令 (close_shell_and_stop)" in line
+                ):
+                    clean_cloud_exit = True
 
             exit_code = proc.wait()
         except Exception as exc:
@@ -576,6 +743,16 @@ class NasScheduler:
             # 无论成功失败，本轮结束立刻关闭 Chromium 与 Xvfb，把内存压回 < 50 MB！
             if not self.browser.is_vnc_running():
                 self.browser.stop_all()
+            with self._lock:
+                if self.browser.is_vnc_running():
+                    self._account_phase = "login_desk"
+                    self._account_cooldown_until = 0.0
+                elif entered_cloud_session and not clean_cloud_exit:
+                    self._account_phase = "cooldown"
+                    self._account_cooldown_until = time.time() + 180.0
+                else:
+                    self._account_phase = "offline"
+                    self._account_cooldown_until = 0.0
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         handoff = _read_json_safe(self.handoff_path)
@@ -614,6 +791,10 @@ class NasScheduler:
 
             if not is_loop_cycle:
                 self.last_run_result = "单次收菜完成" if exit_code == 0 else f"单次收菜异常退出 (code={exit_code})"
+                if self.loop_enabled and exit_code == 0:
+                    synced_wake = self._compute_wake_ts_from_benches()
+                    if synced_wake > time.time():
+                        self.next_wake_ts = synced_wake
                 self.status = "sleeping" if self.loop_enabled else "idle"
                 self.status_note = self.last_run_result
                 self._persist_state()
@@ -661,8 +842,13 @@ class NasScheduler:
         profit_plan = load_cached_profit_plan() or {}
 
         with self._lock:
+            browser_running = self.browser.is_browser_running()
+            vnc_running = self.browser.is_vnc_running()
+            acct = self._get_account_status_locked(
+                now, browser_running=browser_running, vnc_running=vnc_running
+            )
             rem_wake = max(0, int(self.next_wake_ts - now)) if self.next_wake_ts > now else 0
-            vnc_rem = max(0, int(self._vnc_deadline_ts - now)) if self.browser.is_vnc_running() and self._vnc_deadline_ts > now else 0
+            vnc_rem = max(0, int(self._vnc_deadline_ts - now)) if vnc_running and self._vnc_deadline_ts > now else 0
             state = {
                 "status": self.status,
                 "status_note": self.status_note,
@@ -674,8 +860,13 @@ class NasScheduler:
                 "cycle_idx": self.cycle_idx,
                 "last_run_at": self.last_run_at,
                 "last_run_result": self.last_run_result,
-                "browser_running": self.browser.is_browser_running(),
-                "vnc_running": self.browser.is_vnc_running(),
+                "browser_running": browser_running,
+                "vnc_running": vnc_running,
+                "account_online": acct["online"],
+                "account_state": acct["state"],
+                "account_label": acct["label"],
+                "account_note": acct["note"],
+                "account_cooldown_sec": acct["cooldown_sec"],
                 "vnc_port": int(os.environ.get("DFM_VNC_PUBLIC_PORT") or self.browser.vnc_port),
                 "vnc_public_url": os.environ.get("DFM_VNC_PUBLIC_URL", "").strip(),
                 "vnc_auto_close_in_sec": vnc_rem,

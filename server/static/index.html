@@ -100,6 +100,49 @@
     .dot.amber { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
     .dot.red { background: var(--danger); box-shadow: 0 0 8px var(--danger); }
     .dot.blue { background: var(--blue); box-shadow: 0 0 8px var(--blue); }
+    @keyframes dotPulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(1.25); }
+    }
+    .dot.pulse { animation: dotPulse 1.4s ease-in-out infinite; }
+    .acct-strip {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 6px;
+      padding: 7px 12px;
+      border-radius: 9px;
+      font-size: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+    }
+    .acct-strip strong { font-weight: 600; color: var(--text); }
+    .acct-strip.acct-offline {
+      background: rgba(16, 185, 129, 0.10);
+      border-color: rgba(16, 185, 129, 0.35);
+      color: #a7f3d0;
+    }
+    .acct-strip.acct-offline strong { color: #6ee7b7; }
+    .acct-strip.acct-online {
+      background: rgba(239, 68, 68, 0.14);
+      border-color: rgba(239, 68, 68, 0.45);
+      color: #fecaca;
+    }
+    .acct-strip.acct-online strong { color: #fca5a5; }
+    .acct-strip.acct-warn {
+      background: rgba(245, 158, 11, 0.12);
+      border-color: rgba(245, 158, 11, 0.4);
+      color: #fde68a;
+    }
+    .acct-strip.acct-warn strong { color: #fcd34d; }
+    .acct-strip.acct-info {
+      background: rgba(59, 130, 246, 0.12);
+      border-color: rgba(59, 130, 246, 0.4);
+      color: #bfdbfe;
+    }
+    .acct-strip.acct-info strong { color: #93c5fd; }
 
     .card {
       background: var(--surface);
@@ -425,6 +468,7 @@
         </div>
       </div>
       <div class="metrics-bar">
+        <span class="pill"><span id="mAccountDot" class="dot green"></span> 后端上号 <strong id="mAccountState">未上号</strong></span>
         <span class="pill">容器内存 <strong id="mContainerMem">--</strong></span>
         <span class="pill">常驻大脑 <strong id="mSelfMem">--</strong></span>
         <span class="pill"><span id="mBrowserDot" class="dot"></span> 浏览器 <strong id="mBrowserState">已释放</strong></span>
@@ -457,7 +501,12 @@
             <span id="statusText">连接中...</span>
           </div>
           <div id="statusNote" class="status-note">--</div>
-          <div id="lastRunMeta" class="subtitle">上次运行：--</div>
+          <div id="accountStrip" class="acct-strip acct-offline">
+            <span id="accountStripDot" class="dot green"></span>
+            <strong id="accountStripLabel">后端未上号（可安心自玩）</strong>
+            <span id="accountStripNote">当前无云游戏进程，不会占用你的游戏账号</span>
+          </div>
+          <div id="lastRunMeta" class="subtitle" style="margin-top:4px">上次运行：--</div>
         </div>
         <div class="actions">
           <button id="btnPauseToggle" class="btn-pause" onclick="togglePause()">⏸ 暂停防顶号</button>
@@ -700,6 +749,41 @@
         document.getElementById("mBrowserDot").className = "dot " + (st.browser_running ? "blue" : "green");
         document.getElementById("mBrowserState").textContent = st.browser_running ? "运行中" : "已释放(0 MB)";
 
+        // 后端是否上号状态（顶部胶囊 + 主面板状态条）
+        const aState = st.account_state || (st.browser_running ? "in_game" : "offline");
+        const aLabel = st.account_label || (st.account_online ? "后端已上号" : "后端未上号（可安心自玩）");
+        const aNote = st.account_note || "";
+        let aShort = "未上号";
+        let aDotCls = "dot green";
+        let aStripCls = "acct-strip acct-offline";
+        if (aState === "in_game") {
+          aShort = "已上号";
+          aDotCls = "dot red pulse";
+          aStripCls = "acct-strip acct-online";
+        } else if (aState === "launching") {
+          aShort = "即将上号";
+          aDotCls = "dot red pulse";
+          aStripCls = "acct-strip acct-online";
+        } else if (aState === "exiting") {
+          aShort = "退游中";
+          aDotCls = "dot amber pulse";
+          aStripCls = "acct-strip acct-warn";
+        } else if (aState === "cooldown") {
+          aShort = `释放中(${fmtDur(st.account_cooldown_sec || 0)})`;
+          aDotCls = "dot amber";
+          aStripCls = "acct-strip acct-warn";
+        } else if (aState === "login_desk") {
+          aShort = "扫码桌面";
+          aDotCls = "dot blue";
+          aStripCls = "acct-strip acct-info";
+        }
+        document.getElementById("mAccountDot").className = aDotCls;
+        document.getElementById("mAccountState").textContent = aShort;
+        document.getElementById("accountStrip").className = aStripCls;
+        document.getElementById("accountStripDot").className = aDotCls;
+        document.getElementById("accountStripLabel").textContent = aLabel;
+        document.getElementById("accountStripNote").textContent = aNote;
+
         const btnPause = document.getElementById("btnPauseToggle");
         if (st.paused) {
           btnPause.className = "btn-resume";
@@ -745,7 +829,8 @@
 
         // 满仓告警
         const stashBanner = document.getElementById("stashBanner");
-        const alertDeps = data.stash_alert && data.stash_alert.departments ? Object.keys(data.stash_alert.departments) : [];
+        const blockedObj = data.stash_alert && (data.stash_alert.blocked_departments || data.stash_alert.departments);
+        const alertDeps = blockedObj ? Object.keys(blockedObj) : [];
         if (alertDeps.length > 0) {
           stashBanner.classList.add("show");
           document.getElementById("stashBannerText").textContent =
