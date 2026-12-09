@@ -370,6 +370,11 @@ def main() -> int:
         help="可选：当本轮完成后需要休眠/停止/重连时，将调度指令 JSON 写入该文件并立即退出进程以释放全部内存",
     )
     parser.add_argument(
+        "--exit-cloud-on-finish",
+        action="store_true",
+        help="可选：单次收菜任务正常结束后自动执行 ExitCloudGameEntry 优雅退出云游戏以节省时长",
+    )
+    parser.add_argument(
         "--task",
         default="BlackSiteAutoCraftEntry",
         help=(
@@ -545,10 +550,28 @@ def main() -> int:
 
         req = orchestrator.last_sleep_request if runner_managed_cloud_loop else None
         if not req:
+            if (
+                getattr(args, "exit_cloud_on_finish", False)
+                and not is_loop
+                and job.succeeded
+                and not stop_requested
+                and not args.dry_run
+                and not args.test_image
+                and ctrl_mode in ("cloud", "cdp")
+            ):
+                print(f"[Runner][{args.env.upper()}] 单次收菜已完成，正在优雅退出 START 云游戏以节省时长...")
+                try:
+                    exit_job = tasker.post_task("ExitCloudGameEntry")
+                    exit_job.wait()
+                    print(f"[Runner][{args.env.upper()}] 退出云游戏结果: succeeded={exit_job.succeeded}")
+                except Exception as exc:
+                    print(f"[Runner][{args.env.upper()}] 退出云游戏异常（忽略，将直接关闭浏览器）: {exc}")
             print(
                 f"[Runner][{args.env.upper()}] 任务结束: succeeded={job.succeeded}, "
                 f"task_id={getattr(detail, 'task_id', None)}"
             )
+            if hasattr(controller, "close"):
+                controller.close()
             return 0 if job.succeeded else 1
 
         if exit_on_sleep_file is not None:

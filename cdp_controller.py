@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import io
 import json
 import os
@@ -54,6 +55,56 @@ CONTACT_TO_BUTTON: dict[int, tuple[str, int]] = {
     2: ("middle", 4),
 }
 
+CONTACT_TO_X11_BUTTON: dict[int, int] = {
+    0: 1,  # Left
+    1: 3,  # Right
+    2: 2,  # Middle
+}
+
+
+class _X11InputDriver:
+    """Linux Xvfb 原生 X11 XTest 鼠标与滚轮驱动（与 noVNC 同源，彻底避免云游戏串流光标不同步问题）。"""
+
+    def __init__(self, display_name: str) -> None:
+        self._x11 = ctypes.CDLL("libX11.so.6")
+        self._xtst = ctypes.CDLL("libXtst.so.6")
+        self._x11.XOpenDisplay.restype = ctypes.c_void_p
+        self._x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self._x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        self._x11.XFlush.argtypes = [ctypes.c_void_p]
+        self._xtst.XTestFakeMotionEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        self._xtst.XTestFakeButtonEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        self._dpy = self._x11.XOpenDisplay(display_name.encode("utf-8"))
+        if not self._dpy:
+            raise RuntimeError(f"无法打开 X11 Display: {display_name}")
+
+    def move(self, x: int, y: int) -> None:
+        self._xtst.XTestFakeMotionEvent(self._dpy, -1, int(x), int(y), 0)
+        self._x11.XFlush(self._dpy)
+
+    def button(self, btn: int, down: bool) -> None:
+        self._xtst.XTestFakeButtonEvent(self._dpy, int(btn), 1 if down else 0, 0)
+        self._x11.XFlush(self._dpy)
+
+    def close(self) -> None:
+        if self._dpy:
+            try:
+                self._x11.XCloseDisplay(self._dpy)
+            except Exception:
+                pass
+            self._dpy = None
+
 
 class CdpCloudController(CustomController):
     """
@@ -83,20 +134,35 @@ class CdpCloudController(CustomController):
         self.preview_path = Path(preview_path) if preview_path else (Path(env_preview) if env_preview else None)
         self._last_preview_ts: float = 0.0
         self._last_metrics_ts: float = 0.0
+        self._last_tab_check_ts: float = 0.0
+        default_hover = "140" if os.name != "nt" else "20"
+        self.hover_delay_sec: float = max(0.02, float(os.environ.get("DFM_CDP_HOVER_DELAY_MS", default_hover)) / 1000.0)
+        self.press_hold_sec: float = max(0.0, float(os.environ.get("DFM_CDP_PRESS_HOLD_MS", "70" if os.name != "nt" else "0")) / 1000.0)
+        self._x11_input: _X11InputDriver | None = None
+        use_x11 = os.environ.get("DFM_X11_INPUT", "1" if os.name != "nt" else "0").strip().lower() not in ("0", "false", "no")
+        if use_x11 and os.name != "nt" and os.environ.get("DISPLAY"):
+            try:
+                self._x11_input = _X11InputDriver(os.environ["DISPLAY"])
+            except Exception as exc:
+                print(f"[CDP] X11 XTest 鼠标驱动不可用，将回退 CDP 鼠标模式: {exc}")
+                self._x11_input = None
         self._ws: websocket.WebSocket | None = None
         self._msg_id: int = 0
         self._last_css_x: float = 100.0
         self._last_css_y: float = 100.0
+        self._last_x11_x: int = 640
+        self._last_x11_y: int = 360
         self._raw_w: int = 1280
         self._raw_h: int = 720
         self._css_w: float = 1280.0
         self._css_h: float = 720.0
         self._active_buttons: int = 0
         self._active_modifiers: int = 0
+        self._target_id: str = ""
         self._target_url: str = ""
         self._target_title: str = ""
 
-    def _discover_ws_url(self) -> str:
+    def _pick_best_page(self) -> dict[str, Any]:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         url = f"http://{self.host}:{self.port}/json/list"
         raw = opener.open(url, timeout=5).read().decode("utf-8")
@@ -104,7 +170,16 @@ class CdpCloudController(CustomController):
         pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
         if not pages:
             raise RuntimeError(f"在 {url} 未找到可调试的 page 目标: {targets}")
-        chosen = next((p for p in pages if "start.qq.com" in (p.get("url") or "")), pages[0])
+        # 优先选择真正承载云游戏串流的 special-all 页面，其次才是普通 start.qq.com 详情页
+        play_page = next((p for p in pages if "start.qq.com/game/" in (p.get("url") or "")), None)
+        if play_page:
+            return play_page
+        start_page = next((p for p in pages if "start.qq.com" in (p.get("url") or "")), None)
+        return start_page or pages[0]
+
+    def _discover_ws_url(self) -> str:
+        chosen = self._pick_best_page()
+        self._target_id = chosen.get("id", "")
         self._target_url = chosen.get("url", "")
         self._target_title = chosen.get("title", "")
         return chosen["webSocketDebuggerUrl"]
@@ -170,12 +245,35 @@ class CdpCloudController(CustomController):
             return
         try:
             script = self.inject_js_path.read_text(encoding="utf-8")
+            # 始终在当前持久 CDP 会话上注册 NewDocument 注入，确保后续跳转后仍有效；
+            # 脚本头部自带 __maaCloudShellInjected 幂等守卫，不会重复绑定监听器
             self._send_cdp("Page.enable")
             self._send_cdp("Page.addScriptToEvaluateOnNewDocument", {"source": script})
             self._send_cdp("Runtime.evaluate", {"expression": script})
-            print(f"[CDP] 已注入外壳适配脚本: {self.inject_js_path.name}")
+            print(f"[CDP] 已确保外壳适配脚本生效: {self.inject_js_path.name}")
         except Exception as exc:
             print(f"[CDP] 注入外壳脚本失败（忽略继续）: {exc}")
+
+    def _maybe_follow_active_game_tab(self) -> None:
+        now = time.monotonic()
+        if now - self._last_tab_check_ts < 4.0:
+            return
+        self._last_tab_check_ts = now
+        try:
+            best = self._pick_best_page()
+            if best.get("id") and best.get("id") != self._target_id and "start.qq.com/game/" in (best.get("url") or ""):
+                self.close()
+                self._target_id = best.get("id", "")
+                self._target_url = best.get("url", "")
+                self._target_title = best.get("title", "")
+                ws_url = best["webSocketDebuggerUrl"]
+                self._ws = websocket.create_connection(ws_url, timeout=self.timeout, http_proxy_host=None)
+                self._inject_shell_script()
+                self._refresh_viewport_metrics()
+                self._last_metrics_ts = time.monotonic()
+                print(f"[CDP] 检测到新的云游戏播放标签页，已自动切换跟踪: {self._target_url}")
+        except Exception:
+            pass
 
     def connect(self) -> bool:
         try:
@@ -186,7 +284,8 @@ class CdpCloudController(CustomController):
             self._last_metrics_ts = time.monotonic()
             print(
                 f"[CDP] 已连接 {ws_url} | css={int(self._css_w)}x{int(self._css_h)} "
-                f"| fmt={self.screenshot_format} | title={self._target_title!r} | url={self._target_url}"
+                f"| fmt={self.screenshot_format} | mouse={'X11-XTest' if self._x11_input else 'CDP'} "
+                f"| title={self._target_title!r} | url={self._target_url}"
             )
             return True
         except Exception as exc:
@@ -200,6 +299,9 @@ class CdpCloudController(CustomController):
             except Exception:
                 pass
             self._ws = None
+        if self._x11_input is not None:
+            self._x11_input.close()
+            self._x11_input = None
 
     def request_uuid(self) -> str:
         return f"cdp-{self.host}-{self.port}"
@@ -220,6 +322,7 @@ class CdpCloudController(CustomController):
             pass
 
     def screencap(self) -> np.ndarray:
+        self._maybe_follow_active_game_tab()
         now = time.monotonic()
         if now - self._last_metrics_ts > 10.0:
             self._refresh_viewport_metrics()
@@ -240,15 +343,37 @@ class CdpCloudController(CustomController):
         return img
 
     def touch_down(self, contact: int, x: int, y: int, pressure: int) -> bool:
-        button, mask = CONTACT_TO_BUTTON.get(int(contact), ("left", 1))
         cx, cy = self._to_css(x, y)
         self._last_css_x, self._last_css_y = cx, cy
+        if self._x11_input is not None:
+            ix, iy = int(round(cx)), int(round(cy))
+            # UE5 云游戏 UI 在光标已停留在同一按钮/卡片内部时直接点击可能不触发悬停态；
+            # 若距上次光标位置不足 160px，先移出按钮区域再重新移入，确保触发完整的 Leave -> Enter -> Hover -> Click
+            dx = ix - self._last_x11_x
+            dy = iy - self._last_x11_y
+            if dx * dx + dy * dy < 160 * 160:
+                ax = min(1240, ix + 180) if ix < 640 else max(40, ix - 180)
+                ay = max(40, iy - 160) if iy > 360 else min(680, iy + 160)
+                self._x11_input.move(ax, ay)
+                time.sleep(0.15)
+            self._x11_input.move(ix, iy)
+            self._last_x11_x, self._last_x11_y = ix, iy
+            time.sleep(self.hover_delay_sec)
+            # 在按下鼠标前向外壳脚本登记自动化坐标，防止 mousedown 放行 requestPointerLock 锁鼠
+            self._notify_shell_expect(ix, iy)
+            btn = CONTACT_TO_X11_BUTTON.get(int(contact), 1)
+            self._x11_input.button(btn, True)
+            if self.press_hold_sec > 0:
+                time.sleep(self.press_hold_sec)
+            return True
+
+        button, mask = CONTACT_TO_BUTTON.get(int(contact), ("left", 1))
         self._notify_shell_expect(cx, cy)
         self._send_cdp(
             "Input.dispatchMouseEvent",
             {"type": "mouseMoved", "x": cx, "y": cy, "button": "none", "buttons": self._active_buttons},
         )
-        time.sleep(0.02)
+        time.sleep(self.hover_delay_sec)
         self._active_buttons |= mask
         self._notify_shell_expect(cx, cy)
         self._send_cdp(
@@ -262,12 +387,20 @@ class CdpCloudController(CustomController):
                 "clickCount": 1,
             },
         )
+        if self.press_hold_sec > 0:
+            time.sleep(self.press_hold_sec)
         return True
 
     def touch_move(self, contact: int, x: int, y: int, pressure: int) -> bool:
-        button, _ = CONTACT_TO_BUTTON.get(int(contact), ("left", 1))
         cx, cy = self._to_css(x, y)
         self._last_css_x, self._last_css_y = cx, cy
+        if self._x11_input is not None:
+            ix, iy = int(round(cx)), int(round(cy))
+            self._x11_input.move(ix, iy)
+            self._last_x11_x, self._last_x11_y = ix, iy
+            return True
+
+        button, _ = CONTACT_TO_BUTTON.get(int(contact), ("left", 1))
         self._notify_shell_expect(cx, cy)
         self._send_cdp(
             "Input.dispatchMouseEvent",
@@ -282,6 +415,11 @@ class CdpCloudController(CustomController):
         return True
 
     def touch_up(self, contact: int) -> bool:
+        if self._x11_input is not None:
+            btn = CONTACT_TO_X11_BUTTON.get(int(contact), 1)
+            self._x11_input.button(btn, False)
+            return True
+
         button, mask = CONTACT_TO_BUTTON.get(int(contact), ("left", 1))
         self._active_buttons &= ~mask
         self._notify_shell_expect(self._last_css_x, self._last_css_y)
@@ -315,6 +453,19 @@ class CdpCloudController(CustomController):
         return True
 
     def scroll(self, dx: int, dy: int) -> bool:
+        if self._x11_input is not None:
+            self._x11_input.move(int(round(self._last_css_x)), int(round(self._last_css_y)))
+            time.sleep(0.02)
+            # Windows WHEEL_DELTA 负值向下滚(X11 button 5)，正值向上滚(X11 button 4)
+            btn = 5 if int(dy) < 0 else 4
+            notches = max(1, min(10, abs(int(dy)) // 120 or 1))
+            for _ in range(notches):
+                self._x11_input.button(btn, True)
+                time.sleep(0.02)
+                self._x11_input.button(btn, False)
+                time.sleep(0.03)
+            return True
+
         # Windows WHEEL_DELTA 负值向下滚；CDP mouseWheel deltaY 正值向下滚
         self._notify_shell_expect(self._last_css_x, self._last_css_y)
         self._send_cdp(

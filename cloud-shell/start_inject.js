@@ -3,6 +3,9 @@
 //   __maaShellExpect(x, y, dx, dy) 派发自动化输入前登记坐标与位移
 //   __maaShellSetForeground(bool)  同步外壳窗口前后台状态
 (() => {
+    if (window.__maaCloudShellInjected) return;
+    window.__maaCloudShellInjected = true;
+
     // 防止最小化时页面变为 hidden 导致云游戏心跳中断
     for (const [name, value] of [["hidden", false], ["visibilityState", "visible"]]) {
         try {
@@ -34,7 +37,9 @@
         while (expected.length && event.timeStamp - expected[0].time > kExpectTtlMs) {
             expected.shift();
         }
-        return expected.findLast((item) => item.x === event.clientX && item.y === event.clientY);
+        return expected.findLast(
+            (item) => Math.abs(item.x - event.clientX) <= 1 && Math.abs(item.y - event.clientY) <= 1,
+        );
     }
 
     const kHoverTypes = [
@@ -265,6 +270,31 @@
         }
     }
 
+    // 兜底自动关闭 START 云游戏异常断线弹窗（「连接断开，游戏已退出: -1」-> 点击「确定」触发重连流程）
+    const DISCONNECT_MODAL_RE = /连接断开|游戏已退出|已断开连接/;
+    let lastDisconnectDismissAt = 0;
+
+    function dismissCloudDisconnectModal() {
+        const now = performance.now();
+        if (now - lastDisconnectDismissAt < 2000) return;
+        const root = document.body;
+        if (!root) return;
+        const bodyTxt = (root.innerText || "").trim();
+        if (!DISCONNECT_MODAL_RE.test(bodyTxt)) return;
+        const buttons = root.querySelectorAll("button, a, div[role='button'], div[class*='btn'], div[class*='Btn'], span");
+        for (const btn of buttons) {
+            if (!isVisibleElement(btn)) continue;
+            const txt = (btn.innerText || "").trim();
+            if (txt !== "确定" && txt !== "重新连接" && txt !== "知道了") continue;
+            const r = btn.getBoundingClientRect();
+            if (r.width >= 40 && r.width <= 420 && r.height >= 24 && r.height <= 90) {
+                lastDisconnectDismissAt = now;
+                btn.click();
+                return;
+            }
+        }
+    }
+
     if (typeof window !== "undefined" && /start\.qq\.com/i.test(window.location.hostname || "")) {
         let timerId = null;
         const scheduleCheck = () => {
@@ -273,6 +303,7 @@
                 timerId = null;
                 try {
                     dismissCloudExitSummaryModal();
+                    dismissCloudDisconnectModal();
                 } catch (_) {}
             }, 350);
         };
@@ -289,6 +320,7 @@
         window.setInterval(() => {
             try {
                 dismissCloudExitSummaryModal();
+                dismissCloudDisconnectModal();
             } catch (_) {}
         }, 2500);
     }

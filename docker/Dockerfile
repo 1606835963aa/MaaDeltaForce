@@ -51,6 +51,9 @@ RUN if [ -n "$PIP_INDEX_URL" ]; then \
     fi
 
 # 仅复制无头运行与 Web 控制台必需文件（不包含 Windows GUI 与 exe 外壳）
+ENV DFM_CDP_HOVER_DELAY_MS=180 \
+    DFM_CDP_PRESS_HOLD_MS=80
+
 COPY agent /app/agent
 COPY resource /app/resource
 COPY server /app/server

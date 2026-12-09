@@ -9,8 +9,8 @@ services:
     init: true
     security_opt:
       - seccomp:unconfined
-    # 限制峰值 CPU 防止云游戏软解抢占 NAS 其他服务资源（可根据设备核心数调整）
-    cpus: "2.5"
+    # 限制峰值 CPU 防止云游戏软解抢占 NAS 其他服务资源（8核设备建议 3.5，兼顾 OCR 识别速度与其他服务流畅）
+    cpus: "3.5"
     shm_size: "512m"
     environment:
       TZ: Asia/Shanghai

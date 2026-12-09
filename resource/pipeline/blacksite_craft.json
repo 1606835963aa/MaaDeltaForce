@@ -17,13 +17,27 @@
             "[JumpBack]GamePreloadingWait",
             "[JumpBack]BlackSiteClickUpgradeCraftTab",
             "[JumpBack]BlackSiteClickTopTab",
-            "[JumpBack]CloudDismissExitSummaryClickClose",
-            "[JumpBack]CloudDismissExitSummaryModal",
-            "[JumpBack]CloudStartClickLaunch",
-            "[JumpBack]CloudStartClickReconnect",
-            "[JumpBack]CloudStartWaitQueue",
-            "CloudStartLoginRequired"
+            "[JumpBack]EnterBlackSiteCloudStage"
         ]
+    },
+    "EnterBlackSiteCloudStage": {
+        "recognition": "DirectHit",
+        "action": "DoNothing",
+        "max_hit": 90,
+        "next": [
+            "CloudDismissExitSummaryClickClose",
+            "CloudDismissExitSummaryModal",
+            "CloudStartClickLaunch",
+            "CloudStartClickReconnect",
+            "CloudStartWaitQueue",
+            "CloudStartLoginRequired",
+            "EnterBlackSiteCloudStageMiss"
+        ]
+    },
+    "EnterBlackSiteCloudStageMiss": {
+        "recognition": "DirectHit",
+        "action": "DoNothing",
+        "post_delay": 800
     },
     "BlackSiteCraftPageReady": {
         "recognition": "OCR",

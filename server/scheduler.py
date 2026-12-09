@@ -529,17 +529,31 @@ class NasScheduler:
                 cmd.append("--profit")
             if is_loop_cycle:
                 cmd.extend(["--loop", "--exit-on-sleep-file", str(self.handoff_path)])
+            else:
+                cmd.append("--exit-cloud-on-finish")
+
+            runner_env = dict(os.environ)
+            runner_env["DISPLAY"] = self.browser.display
+            runner_env.setdefault("DFM_X11_INPUT", "1")
+
+            def _lower_priority() -> None:
+                try:
+                    os.nice(10)
+                except Exception:
+                    pass
 
             self.log(f"[Runner] 启动收菜子进程: task={task_name}, mode={mode}, level={level}")
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(PROJECT_ROOT),
+                env=runner_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                preexec_fn=_lower_priority if os.name != "nt" else None,
             )
             self._runner_proc = proc
 
