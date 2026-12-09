@@ -24,6 +24,9 @@ def _load_cjk_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
         Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Fonts" / "msyh.ttc",
         Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Fonts" / "simhei.ttf",
         Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Fonts" / "msyhbd.ttc",
+        Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"),
     ]
     for p in candidates:
         if p.is_file():
@@ -77,6 +80,8 @@ class NativeMaaTests(unittest.TestCase):
         controller.touch_down = Mock(return_value=True)
         self.assertTrue(controller.post_connection().wait().succeeded)
         resource = Resource()
+        if os.name != "nt" and hasattr(resource, "use_cpu"):
+            resource.use_cpu()
         self.assertTrue(resource.post_bundle(str(ROOT / "resource")).wait().succeeded)
         tasker = Tasker()
         self.assertTrue(tasker.bind(resource, controller))

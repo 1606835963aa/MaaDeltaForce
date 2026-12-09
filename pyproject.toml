@@ -1,0 +1,25 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+exclude = [
+    ".git",
+    ".venv",
+    "build_cache",
+    "debug",
+    "release",
+    "tmp",
+    "tools/launcher",
+]
+
+[tool.ruff.lint]
+# 仅启用高信噪比正确性规则，避免干扰上游已有代码的风格差异
+select = ["E9", "F", "B", "W6"]
+ignore = ["B904", "B023"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["server", "cdp_controller.py"]
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true
+no_implicit_optional = true

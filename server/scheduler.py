@@ -11,7 +11,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypedDict, get_args
 
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedSeq
@@ -21,6 +21,35 @@ from agent.profit_service import fetch_best_hourly_plan, load_cached_profit_plan
 from server.browser_manager import LinuxBrowserManager
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+SchedulerStatus = Literal[
+    "idle",
+    "sleeping",
+    "running",
+    "paused",
+    "quiet_hours",
+    "login_desk",
+    "login_required",
+    "security_blocked",
+]
+AccountState = Literal[
+    "offline",
+    "launching",
+    "in_game",
+    "exiting",
+    "login_desk",
+    "cooldown",
+]
+ALL_SCHEDULER_STATUSES: tuple[str, ...] = get_args(SchedulerStatus)
+ALL_ACCOUNT_STATES: tuple[str, ...] = get_args(AccountState)
+
+
+class AccountStatusInfo(TypedDict):
+    online: bool
+    state: AccountState
+    label: str
+    note: str
+    cooldown_sec: int
 
 
 def _resolve_data_dir() -> Path:
@@ -153,7 +182,7 @@ class NasScheduler:
         self.pause_reason: str = str(saved_state.get("pause_reason") or "")
         self.next_wake_ts: float = float(saved_state.get("next_wake_ts") or 0.0)
         self.cycle_idx: int = int(saved_state.get("cycle_idx") or 0)
-        self.status: str = "paused" if self.paused else ("sleeping" if self.loop_enabled else "idle")
+        self.status: SchedulerStatus = "paused" if self.paused else ("sleeping" if self.loop_enabled else "idle")
         self.status_note: str = self.pause_reason if self.paused else ("等待下次收菜" if self.loop_enabled else "待命")
         self.last_run_at: str = str(saved_state.get("last_run_at") or "")
         self.last_run_result: str = str(saved_state.get("last_run_result") or "")
@@ -162,8 +191,7 @@ class NasScheduler:
         self._one_shot_requested: bool = False
         self._runner_proc: subprocess.Popen | None = None
         self._vnc_deadline_ts: float = 0.0
-        # 后端账号占用状态：offline | launching | in_game | exiting | login_desk | cooldown
-        self._account_phase: str = "offline"
+        self._account_phase: AccountState = "offline"
         self._account_cooldown_until: float = 0.0
 
         self.browser = LinuxBrowserManager(
@@ -347,7 +375,7 @@ class NasScheduler:
         target_wake = min(candidates)
         return target_wake if target_wake > cur + 30.0 else 0.0
 
-    def _get_account_status_locked(self, now: float, *, browser_running: bool, vnc_running: bool) -> dict[str, Any]:
+    def _get_account_status_locked(self, now: float, *, browser_running: bool, vnc_running: bool) -> AccountStatusInfo:
         if vnc_running:
             return {
                 "online": False,

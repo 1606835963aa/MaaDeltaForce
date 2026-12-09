@@ -16,7 +16,7 @@
   </p>
 
   <p align="center">
-    <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D7?style=flat-square&logo=windows" />
+    <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Linux%20%2F%20NAS%20Docker-0078D7?style=flat-square" />
     <img alt="Language" src="https://img.shields.io/badge/Language-Python%203.11%20%2F%20Pipeline-3776AB?style=flat-square&logo=python&logoColor=white" />
     <a href="https://github.com/quensol/MaaDeltaForce/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/github/license/quensol/MaaDeltaForce?style=flat-square" /></a>
     <br />
@@ -90,10 +90,12 @@
 
 ### 方式二：NAS / Linux 服务器 Docker 7×24 部署（ARM64 & AMD64）
 
-适用于绿联、群晖、威联通、飞牛 fnOS、树莓派及各类 Linux 服务器，采用“常驻极简 Web 控制台（待机约 30–50 MB）+ 按需拉起收菜进程并即刻回收内存”架构，支持手机/电脑一键暂停防顶号、免打扰时段与按需扫码桌面：
+适用于绿联、群晖、威联通、飞牛 fnOS、树莓派及各类 Linux 服务器，支持 ARM64 与 AMD64 双架构：
 
-- 完整部署与配置文档请查看：[docker/README.md](./docker/README.md)
-- 一键启动：`docker compose up -d`，浏览器访问 `http://<设备IP>:18080` 即可。
+- **极低待机占用**：常驻极简 Web 控制台待机仅 **~25–35 MB**（3 个进程、CPU 0.03%），仅在到点收菜的几分钟内按需拉起 Chromium 与 OCR 引擎，结束后自动优雅退游并彻底释放内存；
+- **防顶号与状态透明**：控制台实时显示 **后端是否上号（6 种状态）**，支持手机/电脑 **一键暂停防顶号**、**每日免打扰时段** 与 **按需 noVNC 扫码登录桌面**；
+- **复用缓存倒计时**：开启无人值守循环时自动复用已保存的 4 台完工倒计时，不再重复白上号；
+- 完整部署步骤、环境变量与实测性能请查看：[docker/README.md](./docker/README.md)（一键启动 `docker compose up -d`，浏览器访问 `http://<设备IP>:18080`）。
 
 ---
 
@@ -175,27 +177,45 @@ uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 
 产物输出至 `release\` 目录，包含完整便携包 `DeltaForceMaa-vX.Y.Z-win64-portable.zip` 与轻量增量热更包 `DeltaForceMaa-vX.Y.Z-app-update.zip`。如需构建标准安装包，可使用 Inno Setup 6 编译 [DeltaForceMaa.iss](tools/installer/DeltaForceMaa.iss)。
 
-### 3. 项目目录结构
+### 3. 本地验证与自动化测试
+
+提交代码前请运行静态契约校验与单元测试（Windows 与 Linux 均支持，CI 也会在双平台自动执行）：
+
+```bash
+python -X utf8 tools/ci_verify.py --mode ci
+python -X utf8 -m unittest discover -s tests -v
+```
+
+面向 AI 编码助手的精简架构索引与非代码约束说明见 [AGENTS.md](./AGENTS.md)。
+
+### 4. 项目目录结构
 
 ```text
 ├── gui_app.py                  # Windows 11 Fluent GUI 主入口
-├── maa_runner.py               # MaaFramework 命令行任务运行器
-├── launch_cloud_shell.py       # WebView2 云游戏外壳启动器（支持 prod/dev 隔离）
+├── maa_runner.py               # MaaFramework 命令行任务运行器（Windows / Linux 通用）
+├── launch_cloud_shell.py       # WebView2 云游戏外壳启动器（Windows prod/dev 隔离）
 ├── capture_screen.py           # 后台截图与 PP-OCRv6 坐标诊断工具
-├── cdp_controller.py           # CDP 远程调试控制器（dev 环境使用）
+├── cdp_controller.py           # CDP 控制器 + Linux X11-XTest 虚拟鼠标/滚轮驱动
 ├── fetch_crafting_profits.py   # moligod.com 特勤处实时行情拉取模块
 ├── interface.json              # MaaFramework ProjectInterface V2 清单
 ├── config.yaml                 # 特勤处物品词典、基础坐标与匹配阈值
 ├── user_config.yaml            # 静态制造队列、保活/退游与满仓通知配置
+├── docker-compose.yml          # NAS / Linux Docker Compose 一键编排
+├── requirements-linux.txt      # Linux / Docker 无头运行精简依赖清单
+├── pyproject.toml              # ruff / mypy 静态检查与类型约束配置
+├── AGENTS.md                   # AI 代理精简索引与验证入口
 ├── CHANGELOG.md                # 语义化版本更新日志（自动联动 Release Notes）
 ├── agent/                      # MaaFramework CustomAction、自动更新与脱敏反馈模块
+├── server/                     # NAS / Linux 低内存调度器、浏览器生命周期与 Web 控制台
+├── docker/                     # 多架构 Dockerfile、入口脚本与 NAS 部署文档
 ├── gui/                        # PySide6-Fluent-Widgets 桌面界面、新手引导与弹窗
 ├── resource/                   # Pipeline JSON、PP-OCRv6 模型、模板与品牌图标
-├── cloud-shell/                # WebView2 云游戏外壳程序与注入脚本
+├── cloud-shell/                # WebView2 云游戏外壳程序与 start.qq.com 注入脚本
 ├── cloudflare/                 # Cloudflare Worker + R2 脱敏反馈服务端
 ├── config/                     # MaaFramework 全局选项与排除清单
+├── tests/                      # 回归测试、原生 OCR 测试与 NAS/WebUI 契约测试
 ├── scripts/                    # 开发调试用辅助脚本
-└── tools/                      # 便携包构建、Release Notes 生成与 Inno Setup 脚本
+└── tools/                      # CI 静态校验、便携包构建与 Inno Setup 脚本
 ```
 
 </details>

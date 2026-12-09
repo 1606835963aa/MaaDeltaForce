@@ -2,13 +2,13 @@ name: CI Check
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main, dev, feat/linux-docker-webui]
   pull_request:
     branches: [main, dev]
 
 jobs:
-  validate:
-    name: Syntax, Pipeline & Unit Checks
+  validate-windows:
+    name: Windows · Syntax, Pipeline & Unit Checks
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -22,12 +22,40 @@ jobs:
       - name: Install validation and regression test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install PyYAML ruamel.yaml rapidfuzz maafw==5.16.1 numpy Pillow websocket-client
+          pip install PyYAML ruamel.yaml rapidfuzz maafw==5.16.1 numpy Pillow websocket-client cryptography
 
-      - name: Run syntax, pipeline and unit checks
+      - name: Run static invariants and CI checks
         shell: pwsh
         run: python -X utf8 tools\ci_verify.py --mode ci
 
       - name: Run regression tests
         shell: pwsh
         run: python -X utf8 -m unittest discover -s tests -v
+
+  validate-linux:
+    name: Linux · Headless, NAS WebUI & Native OCR Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install CJK font for synthetic OCR tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-wqy-zenhei
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux headless dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-linux.txt
+
+      - name: Run static invariants and CI checks
+        run: python3 -X utf8 tools/ci_verify.py --mode ci
+
+      - name: Run regression and NAS server tests
+        run: python3 -X utf8 -m unittest discover -s tests -v
