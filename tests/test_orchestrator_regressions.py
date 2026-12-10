@@ -241,6 +241,55 @@ class OrchestratorRegressionTests(unittest.TestCase):
         self.assertEqual(snapshots[0][1]["work"], snapshots[1][1]["work"])
         self.assertEqual(snapshots[1][1]["work"], snapshots[2][1]["work"])
 
+    def test_popup_confirm_ignores_long_body_text(self) -> None:
+        self.context.run_recognition.side_effect = lambda node, image: SimpleNamespace(
+            hit=(node == "BlackSiteDismissPopupConfirm"),
+            box=(512, 443, 256, 16),
+            best_result=SimpleNamespace(text="部分数量的物品价格有变动，请确认是否购买", box=(512, 443, 256, 16)),
+        )
+        ok = self.action._dismiss_popup_confirm(self.context, object())
+        self.assertFalse(ok)
+        self.context.run_action.assert_not_called()
+
+    def test_price_change_modal_dismisses_via_esc_and_retries(self) -> None:
+        self.action._grab_image = Mock(return_value=object())
+        self.action._read_action_button_and_hint = Mock(
+            side_effect=[("一键补齐", (1120, 633), ""), ("一键补齐", (1120, 633), ""), ("生产", (1120, 633), "")]
+        )
+        price_modal_open = [False]
+        esc_count = [0]
+
+        def click(context, x, y, post_delay_ms=250):
+            if (x, y) == (640, 502) and esc_count[0] == 0:
+                price_modal_open[0] = True
+
+        def press_esc(context):
+            esc_count[0] += 1
+            price_modal_open[0] = False
+
+        def recognize(node, image, **kwargs):
+            if node == "BlackSitePriceChangeModal":
+                return SimpleNamespace(hit=price_modal_open[0], box=None, best_result=None)
+            if node == "BlackSiteBuyModalTitle":
+                return SimpleNamespace(hit=not price_modal_open[0], box=None, best_result=None)
+            if node == "BlackSiteScanPrice":
+                return SimpleNamespace(hit=True, box=None, best_result=SimpleNamespace(text="42,142", box=None))
+            return SimpleNamespace(hit=False, box=None, best_result=None)
+
+        self.action._click = Mock(side_effect=click)
+        self.action._press_esc = Mock(side_effect=press_esc)
+        self.action._ensure_back_on_craft_page = Mock(return_value=object())
+        self.action._is_on_craft_page = Mock(return_value=True)
+        self.action._scan_department_status = Mock(return_value=(28796, "timer='07:59:56'"))
+        self.context.run_recognition.side_effect = recognize
+
+        with patch("agent.actions.time.sleep"):
+            ok = self.action._execute_selected_item_craft(
+                self.context, "work", ".45 ACP Super", consume_config=False
+            )
+        self.assertTrue(ok)
+        self.assertGreaterEqual(esc_count[0], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

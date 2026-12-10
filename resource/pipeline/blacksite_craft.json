@@ -23,7 +23,8 @@
     "EnterBlackSiteCloudStage": {
         "recognition": "DirectHit",
         "action": "DoNothing",
-        "max_hit": 90,
+        "timeout": 2000,
+        "max_hit": 25,
         "next": [
             "CloudDismissExitSummaryClickClose",
             "CloudDismissExitSummaryModal",
@@ -155,9 +156,20 @@
         ],
         "action": "DoNothing"
     },
+    "BlackSitePriceChangeModal": {
+        "recognition": "OCR",
+        "expected": "价格变动|变动提醒|价格有变动",
+        "roi": [
+            240,
+            140,
+            560,
+            340
+        ],
+        "action": "DoNothing"
+    },
     "BlackSiteDismissPopupConfirm": {
         "recognition": "OCR",
-        "expected": "确定|确认|知道了|关闭",
+        "expected": "^(确定|确认|知道了|关闭|确认购买)$",
         "roi": [
             400,
             340,

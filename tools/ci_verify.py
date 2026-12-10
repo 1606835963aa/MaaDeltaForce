@@ -123,11 +123,21 @@ def _verify_pipeline_graph() -> tuple[int, int]:
 
     cloud_stage = all_nodes.get("EnterBlackSiteCloudStage", {})
     max_hit = cloud_stage.get("max_hit")
-    assert isinstance(max_hit, int) and max_hit > 0, "EnterBlackSiteCloudStage must define a positive integer max_hit"
+    assert isinstance(max_hit, int) and 0 < max_hit <= 40, (
+        "EnterBlackSiteCloudStage.max_hit must be in (0, 40] so unknown modals fail before START 15-min idle kick"
+    )
     cloud_next = [_strip_node_prefix(n) for n in cloud_stage.get("next", []) if isinstance(n, str)]
     assert cloud_next and cloud_next[-1] == "EnterBlackSiteCloudStageMiss", (
         "EnterBlackSiteCloudStage.next must terminate with EnterBlackSiteCloudStageMiss fallback"
     )
+
+    # 通用弹窗确认按钮正则必须严格锚定，防止误点“请确认是否购买”等长提示正文
+    popup_confirm = all_nodes.get("BlackSiteDismissPopupConfirm", {})
+    popup_exp = popup_confirm.get("expected", "")
+    assert isinstance(popup_exp, str) and popup_exp.startswith("^") and popup_exp.endswith("$"), (
+        f"BlackSiteDismissPopupConfirm.expected must be anchored (^...$), got {popup_exp!r}"
+    )
+    assert "BlackSitePriceChangeModal" in all_nodes, "BlackSitePriceChangeModal node is required"
 
     return len(pipeline_files), len(all_nodes)
 
@@ -136,7 +146,14 @@ def _verify_js_and_webui_contracts() -> None:
     """校验 start_inject.js、Web 控制台状态字面量与前后端契约一致；若本机有 node 则顺带做 JS 语法检查。"""
     inject_path = PROJECT_ROOT / "cloud-shell" / "start_inject.js"
     inject_js = inject_path.read_text(encoding="utf-8")
-    for token in ("__maaCloudShellInjected", "__maaShellExpect", "dismissCloudDisconnectModal", "requestPointerLock"):
+    for token in (
+        "__maaCloudShellInjected",
+        "__maaShellExpect",
+        "dismissCloudDisconnectModal",
+        "recoverEndedVideoStream",
+        "关闭窗口",
+        "requestPointerLock",
+    ):
         assert token in inject_js, f"cloud-shell/start_inject.js missing required contract token: {token}"
 
     html_path = PROJECT_ROOT / "server" / "static" / "index.html"

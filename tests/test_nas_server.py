@@ -27,6 +27,7 @@ def _make_bare_scheduler(tmp_dir: Path) -> NasScheduler:
     sched.state_path = tmp_dir / "web_state.json"
     sched.handoff_path = tmp_dir / "sleep_handoff.json"
     sched.preview_path = tmp_dir / "latest_preview.jpg"
+    sched.run_timeout_sec = 1080.0
     sched._lock = threading.RLock()
     sched._wakeup_event = threading.Event()
     sched._shutdown_event = threading.Event()
@@ -298,6 +299,51 @@ class NasSchedulerAndWebTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_harvest_watchdog_kills_stalled_runner_and_reclaims_browser(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sched = _make_bare_scheduler(Path(td))
+            sched.loop_enabled = True
+            sched.run_timeout_sec = 0.25
+            sched.browser.cdp_port = 9229
+            sched.browser.display = ":99"
+
+            killed = threading.Event()
+
+            class _StalledProc:
+                def __init__(self) -> None:
+                    self._rc: int | None = None
+                    self.stdout = self._iter_lines()
+
+                def _iter_lines(self):
+                    yield "[Runner] started\n"
+                    killed.wait(timeout=3.0)
+
+                def poll(self) -> int | None:
+                    return self._rc
+
+                def terminate(self) -> None:
+                    self._rc = -15
+                    killed.set()
+
+                def kill(self) -> None:
+                    self._rc = -9
+                    killed.set()
+
+                def wait(self, timeout: float | None = None) -> int:
+                    killed.wait(timeout=timeout or 3.0)
+                    return self._rc if self._rc is not None else -15
+
+            fake_proc = _StalledProc()
+            with patch("server.scheduler.subprocess.Popen", return_value=fake_proc):
+                sched._execute_harvest(is_loop_cycle=True)
+
+            self.assertTrue(killed.is_set())
+            sched.browser.stop_all.assert_called_once()
+            self.assertEqual(sched.status, "sleeping")
+            self.assertEqual(sched.consecutive_errors, 1)
+            self.assertIn("超时", sched.status_note)
+            self.assertEqual(sched._account_phase, "cooldown")
 
 
 if __name__ == "__main__":

@@ -306,15 +306,24 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 if sec_hint:
                     raise SecurityVerifyRequiredError(sec_hint)
 
-                # 处理交易行价格波动导致的购买失败确认弹窗（点掉后继续下一轮补齐重试）
-                dismissed_confirm = self._dismiss_popup_confirm(context, img)
-                if dismissed_confirm:
-                    print("[MaaCraft] 检测到价格波动/购买确认弹窗，已自动点击确认并重试一键补齐...")
-                    time.sleep(0.6)
+                # 优先处理交易行「价格变动提醒」弹窗（按 Esc 关闭，避免把提示正文“请确认是否购买”当按钮误点）
+                dismissed_confirm = False
+                if self._dismiss_price_change_modal(context, img):
+                    dismissed_confirm = True
                     img = self._grab_image(context)
                     sec_hint = self._check_security_verify(context, img)
                     if sec_hint:
                         raise SecurityVerifyRequiredError(sec_hint)
+                else:
+                    # 处理其他通用确认弹窗（点掉后继续下一轮补齐重试）
+                    dismissed_confirm = self._dismiss_popup_confirm(context, img)
+                    if dismissed_confirm:
+                        print("[MaaCraft] 检测到价格波动/购买确认弹窗，已自动点击确认并重试一键补齐...")
+                        time.sleep(0.6)
+                        img = self._grab_image(context)
+                        sec_hint = self._check_security_verify(context, img)
+                        if sec_hint:
+                            raise SecurityVerifyRequiredError(sec_hint)
 
                 # 如果补齐弹窗依然开着（比如涨价/部分缺货），关闭后再复检按钮
                 still_modal = context.run_recognition("BlackSiteBuyModalTitle", img)
@@ -544,13 +553,36 @@ class BlackSiteCraftOrchestrator(CustomAction):
             return normalize_ocr_text(getattr(reco.best_result, "text", "安全验证"))
         return None
 
+    _NON_BUTTON_POPUP_TEXT_TOKENS = ("请确认", "是否", "价格", "变动", "提醒")
+
+    def _dismiss_price_change_modal(self, context: Context, image: np.ndarray) -> bool:
+        """检测交易行「价格变动提醒」弹窗并按 Esc 安全关闭，避免卡死或盲买暴涨材料。"""
+        reco = context.run_recognition("BlackSitePriceChangeModal", image)
+        if not (reco and reco.hit):
+            return False
+        print("[MaaCraft] 检测到交易行「价格变动提醒」弹窗，按 Esc 关闭并重试...")
+        self._press_esc(context)
+        time.sleep(0.6)
+        after = self._grab_image(context)
+        again = context.run_recognition("BlackSitePriceChangeModal", after)
+        if again and again.hit:
+            self._press_esc(context)
+            time.sleep(0.6)
+        return True
+
     def _dismiss_popup_confirm(self, context: Context, image: np.ndarray) -> bool:
-        """安全点击识别到的通用确认/确定弹窗，先排查安全验证，再显式传入识别 box 并校验点击结果。"""
+        """安全点击识别到的通用确认/确定弹窗，先排查安全验证与长正文误匹配，再显式传入识别 box。"""
         sec_hint = self._check_security_verify(context, image)
         if sec_hint:
             raise SecurityVerifyRequiredError(sec_hint)
         confirm = context.run_recognition("BlackSiteDismissPopupConfirm", image)
         if not (confirm and confirm.hit):
+            return False
+        matched_text = normalize_ocr_text(getattr(confirm.best_result, "text", "") if confirm.best_result is not None else "")
+        if matched_text and (
+            len(matched_text) > 6 or any(tok in matched_text for tok in self._NON_BUTTON_POPUP_TEXT_TOKENS)
+        ):
+            print(f"[MaaCraft] 忽略非按钮提示文本 ({matched_text!r})，避免误点弹窗正文")
             return False
         box = getattr(confirm, "box", None)
         if box is None and confirm.best_result is not None:
@@ -625,6 +657,8 @@ class BlackSiteCraftOrchestrator(CustomAction):
                 img = self._grab_image(context)
                 if self._is_on_craft_page(context, img):
                     return img
+                continue
+            if self._dismiss_price_change_modal(context, img):
                 continue
             if self._dismiss_popup_confirm(context, img):
                 time.sleep(0.5)

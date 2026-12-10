@@ -164,6 +164,10 @@ class NasScheduler:
         self.state_path = self.data_dir / "web_state.json"
         self.handoff_path = self.data_dir / "sleep_handoff.json"
         self.preview_path = self.data_dir / "latest_preview.jpg"
+        try:
+            self.run_timeout_sec: float = max(60.0, float(os.environ.get("MAA_RUN_TIMEOUT_SEC", "1080") or "1080"))
+        except ValueError:
+            self.run_timeout_sec = 1080.0
 
         self._lock = threading.RLock()
         self._wakeup_event = threading.Event()
@@ -665,7 +669,9 @@ class NasScheduler:
         security_verify_hit = False
         entered_cloud_session = False
         clean_cloud_exit = False
+        timed_out = False
         exit_code = -1
+        watchdog: threading.Timer | None = None
 
         try:
             with self._lock:
@@ -738,6 +744,24 @@ class NasScheduler:
             )
             self._runner_proc = proc
 
+            timeout_sec = float(getattr(self, "run_timeout_sec", 1080.0) or 1080.0)
+            if timeout_sec > 0:
+
+                def _on_run_timeout() -> None:
+                    nonlocal timed_out
+                    if proc.poll() is not None:
+                        return
+                    timed_out = True
+                    self.log(
+                        f"[Server] ⚠️ 单轮收菜超过 {int(timeout_sec)} 秒仍未结束（疑似卡死或云游戏断流），"
+                        "强制终止本轮并回收全部内存！"
+                    )
+                    self._stop_active_runner()
+
+                watchdog = threading.Timer(timeout_sec, _on_run_timeout)
+                watchdog.daemon = True
+                watchdog.start()
+
             assert proc.stdout is not None
             for raw_line in proc.stdout:
                 line = raw_line.rstrip()
@@ -767,6 +791,8 @@ class NasScheduler:
         except Exception as exc:
             self.log(f"[Server] ❌ 收菜执行异常: {exc}")
         finally:
+            if watchdog is not None:
+                watchdog.cancel()
             self._runner_proc = None
             # 无论成功失败，本轮结束立刻关闭 Chromium 与 Xvfb，把内存压回 < 50 MB！
             if not self.browser.is_vnc_running():
@@ -818,8 +844,11 @@ class NasScheduler:
                 return
 
             if not is_loop_cycle:
-                self.last_run_result = "单次收菜完成" if exit_code == 0 else f"单次收菜异常退出 (code={exit_code})"
-                if self.loop_enabled and exit_code == 0:
+                if timed_out:
+                    self.last_run_result = f"单次收菜超时强停（>{int(self.run_timeout_sec)}s）"
+                else:
+                    self.last_run_result = "单次收菜完成" if exit_code == 0 else f"单次收菜异常退出 (code={exit_code})"
+                if self.loop_enabled and exit_code == 0 and not timed_out:
                     synced_wake = self._compute_wake_ts_from_benches()
                     if synced_wake > time.time():
                         self.next_wake_ts = synced_wake
@@ -856,8 +885,13 @@ class NasScheduler:
             backoff = min(900, 60 * self.consecutive_errors)
             self.next_wake_ts = time.time() + backoff
             self.status = "sleeping"
-            self.status_note = f"本轮异常 ({handoff.get('reason') or f'exit={exit_code}'})，{backoff} 秒后重试 ({self.consecutive_errors}/5)"
-            self.last_run_result = f"异常，{backoff}s 后重试"
+            reason_label = (
+                f"单轮执行超时>{int(self.run_timeout_sec)}s已强停"
+                if timed_out
+                else str(handoff.get("reason") or f"exit={exit_code}")
+            )
+            self.status_note = f"本轮异常 ({reason_label})，{backoff} 秒后重试 ({self.consecutive_errors}/5)"
+            self.last_run_result = f"超时强停，{backoff}s 后重试" if timed_out else f"异常，{backoff}s 后重试"
             self.log(f"[Server] ⚠️ {self.status_note}")
             self._persist_state()
 

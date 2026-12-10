@@ -270,9 +270,22 @@
         }
     }
 
-    // 兜底自动关闭 START 云游戏异常断线弹窗（「连接断开，游戏已退出: -1」-> 点击「确定」触发重连流程）
-    const DISCONNECT_MODAL_RE = /连接断开|游戏已退出|已断开连接/;
+    // 兜底自动关闭 START 云游戏异常断线/挂机踢出弹窗，并在主标签页 window.close() 无效变黑屏时主动跳回游戏入口页触发重连
+    const START_GAME_ENTRY_URL = "https://start.qq.com/game/special-all/?ADTAG=10000000#/game/600185?pass=1";
+    const DISCONNECT_MODAL_RE = /连接断开|游戏已退出|已断开连接|长时间未操作/;
     let lastDisconnectDismissAt = 0;
+    let videoEndedSince = 0;
+    let lastStreamRecoverAt = 0;
+
+    function navigateBackToStartEntry() {
+        const now = performance.now();
+        if (now - lastStreamRecoverAt < 10000) return;
+        lastStreamRecoverAt = now;
+        videoEndedSince = 0;
+        try {
+            window.location.href = START_GAME_ENTRY_URL;
+        } catch (_) {}
+    }
 
     function dismissCloudDisconnectModal() {
         const now = performance.now();
@@ -285,13 +298,52 @@
         for (const btn of buttons) {
             if (!isVisibleElement(btn)) continue;
             const txt = (btn.innerText || "").trim();
-            if (txt !== "确定" && txt !== "重新连接" && txt !== "知道了") continue;
+            if (txt !== "确定" && txt !== "重新连接" && txt !== "知道了" && txt !== "关闭窗口") continue;
             const r = btn.getBoundingClientRect();
             if (r.width >= 40 && r.width <= 420 && r.height >= 24 && r.height <= 90) {
                 lastDisconnectDismissAt = now;
                 btn.click();
+                if (txt === "关闭窗口" || /长时间未操作/.test(bodyTxt)) {
+                    // 主标签页中 window.close() 会被浏览器拦截并残留永久黑屏页，延迟跳回入口页让流程重新拉起
+                    window.setTimeout(() => {
+                        if (/webcg_common=1/i.test(window.location.href || "")) {
+                            navigateBackToStartEntry();
+                        }
+                    }, 1500);
+                }
                 return;
             }
+        }
+    }
+
+    function recoverEndedVideoStream() {
+        const video = document.getElementById("start-media-video") || document.querySelector("video");
+        const stream = video && video.srcObject;
+        if (!stream || typeof stream.getVideoTracks !== "function") {
+            videoEndedSince = 0;
+            return;
+        }
+        const tracks = stream.getVideoTracks();
+        if (!tracks || tracks.length === 0) {
+            videoEndedSince = 0;
+            return;
+        }
+        const allEnded = tracks.every((t) => t && t.readyState === "ended");
+        if (!allEnded) {
+            videoEndedSince = 0;
+            return;
+        }
+        const bodyTxt = (document.body && document.body.innerText) || "";
+        if (CONFIRM_EXIT_RE.test(bodyTxt)) {
+            return;
+        }
+        const now = performance.now();
+        if (!videoEndedSince) {
+            videoEndedSince = now;
+            return;
+        }
+        if (now - videoEndedSince >= 12000) {
+            navigateBackToStartEntry();
         }
     }
 
@@ -321,6 +373,7 @@
             try {
                 dismissCloudExitSummaryModal();
                 dismissCloudDisconnectModal();
+                recoverEndedVideoStream();
             } catch (_) {}
         }, 2500);
     }
